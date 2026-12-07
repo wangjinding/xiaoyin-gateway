@@ -4606,7 +4606,12 @@ async def models_sync_run(request: Request, _auth=Depends(require_auth)):
     timeout = int(getattr(cfg.model_sync, "timeout", 600) or 600)
     log.warning("模型同步由 %s 手动触发（providers=%s, apply=%s）",
                 request.state.account, providers or "全部", apply_flag)
-    result = await asyncio.to_thread(_model_run_sync, providers, apply_flag, timeout)
+    # 参与供应商：请求没指定就用设置里的（2026-12-07 老板要求：同步按钮不再重复配置）
+    eff_providers = providers or list(cfg.model_sync.providers or [])
+    result = await asyncio.to_thread(
+        _model_run_sync, eff_providers, apply_flag, timeout,
+        "manual", request.state.account,
+        int(getattr(cfg.model_sync, "keep_logs", 30) or 30))
     return result
 
 
@@ -4629,6 +4634,7 @@ def _replace_model_sync_section(text: str, vals: dict) -> str:
         prov_line,
         f"  apply: {apply_v}\n",
         f"  timeout: {int(vals.get('timeout') or 600)}\n",
+        f"  keep_logs: {int(vals.get('keep_logs') or 30)}\n",
     ]
     lines = text.splitlines(keepends=True)
     start = None
@@ -4688,9 +4694,18 @@ async def models_sync_config_put(request: Request, _auth=Depends(require_auth)):
 
     old_cfg = _cfg()
     text = await asyncio.to_thread(Path(CONFIG_PATH).read_text, encoding="utf-8")
+    keep_logs = body.get("keep_logs", getattr(old_cfg.model_sync, "keep_logs", 30))
+    try:
+        keep_logs = int(keep_logs)
+    except Exception:  # noqa: BLE001
+        raise HTTPException(400, "keep_logs 必须是整数")
+    if not (1 <= keep_logs <= 500):
+        raise HTTPException(400, "keep_logs 取值范围 1 - 500")
+
     new_text = _replace_model_sync_section(text, {
         "enabled": enabled, "schedule": schedule, "providers": providers,
         "apply": apply_flag, "timeout": getattr(old_cfg.model_sync, "timeout", 600),
+        "keep_logs": keep_logs,
     })
     try:
         raw_new = yaml.safe_load(new_text)
@@ -4707,6 +4722,26 @@ async def models_sync_config_put(request: Request, _auth=Depends(require_auth)):
     return {"status": "ok", "config": _model_sync_status(new_cfg), "warnings": warns,
             "path": info.get("path", str(CONFIG_PATH)), "backup": info.get("backup", ""),
             "mtime": _state["mtime"]}
+
+
+@app.get("/api/models/sync/logs")
+async def models_sync_logs(request: Request, limit: int = 50, _auth=Depends(require_auth)):
+    """同步日志列表（仅管理员），新→旧。"""
+    _require_admin(request)
+    from app.model_sync import list_logs as _ml
+    n = max(1, min(200, int(limit or 50)))
+    return {"logs": await asyncio.to_thread(_ml, n)}
+
+
+@app.get("/api/models/sync/logs/{log_id}")
+async def models_sync_log_detail(log_id: str, request: Request, _auth=Depends(require_auth)):
+    """单份同步日志详情（仅管理员）。"""
+    _require_admin(request)
+    from app.model_sync import read_log as _mr
+    d = await asyncio.to_thread(_mr, log_id)
+    if d is None:
+        raise HTTPException(404, "日志不存在")
+    return d
 
 
 @app.get("/api/models/sync/status")

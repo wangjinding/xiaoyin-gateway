@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import subprocess
 import sys
 import time
@@ -37,6 +38,87 @@ _SCRIPTS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 # 进程内运行状态（单例；网关单进程部署，够用）
+# 同步日志持久化（2026-12-07 老板要求：日志要能查、保留份数可配，默认 30 份）。
+#   一次同步 = 一个 JSON 文件，文件名带时间戳（天然可排序），保留份数由 model_sync.keep_logs 控制。
+LOG_DIR = ROOT / "data" / "model_sync_logs"
+
+
+def _log_id(_started: datetime | None = None) -> str:
+    """日志 id：用**写入时刻**（含微秒）保证唯一 —— started_at 是秒级精度，
+    同一秒内连点两次会生成同名文件、后一份把前一份覆盖掉。"""
+    return datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+
+
+def _write_log(result: dict[str, Any], trigger: str, account: str = "", keep: int = 30) -> str:
+    """把一次同步结果落盘成 JSON 日志，并按 keep 清理旧文件。返回日志 id。"""
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        started = datetime.fromisoformat(result.get("started_at") or datetime.now().isoformat())
+        log_id = _log_id(started)
+        payload = dict(result)
+        payload["id"] = log_id
+        payload["trigger"] = trigger
+        payload["account"] = account
+        (LOG_DIR / f"{log_id}.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+        _prune_logs(keep)
+        return log_id
+    except Exception:  # noqa: BLE001
+        log.exception("写同步日志失败（不影响同步本身）")
+        return ""
+
+
+def _prune_logs(keep: int) -> None:
+    """只保留最近 keep 份（按文件名时间倒序）。"""
+    try:
+        files = sorted(LOG_DIR.glob("*.json"), reverse=True)
+        for f in files[max(1, int(keep or 30)):]:
+            f.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        log.warning("清理同步日志失败", exc_info=True)
+
+
+def list_logs(limit: int = 50) -> list[dict[str, Any]]:
+    """日志列表（新→旧）。只返回摘要，详情走 read_log。"""
+    out: list[dict[str, Any]] = []
+    try:
+        if not LOG_DIR.is_dir():
+            return out
+        for f in sorted(LOG_DIR.glob("*.json"), reverse=True)[: max(1, limit)]:
+            try:
+                d = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                continue
+            out.append({
+                "id": d.get("id") or f.stem,
+                "started_at": d.get("started_at"),
+                "ended_at": d.get("ended_at"),
+                "trigger": d.get("trigger"),
+                "account": d.get("account"),
+                "apply": d.get("apply"),
+                "ok": d.get("ok"),
+                "duration_ms": d.get("duration_ms"),
+                "summary": d.get("summary") or {},
+                "errors": len(d.get("errors") or []),
+            })
+    except Exception:  # noqa: BLE001
+        log.exception("读取同步日志列表失败")
+    return out
+
+
+def read_log(log_id: str) -> dict[str, Any] | None:
+    """读单份日志详情；id 做白名单校验（防路径穿越）。"""
+    if not log_id or not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9]{6}", log_id):
+        return None
+    f = LOG_DIR / f"{log_id}.json"
+    if not f.is_file():
+        return None
+    try:
+        return json.loads(f.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 _state: dict[str, Any] = {
     "running": False,
     "last_run_at": None,        # ISO 字符串
@@ -118,6 +200,9 @@ def run_sync(
     providers: list[str] | None = None,
     apply: bool = True,
     timeout: int = 600,
+    trigger: str = "manual",
+    account: str = "",
+    keep_logs: int = 30,
 ) -> dict[str, Any]:
     """执行一次同步（同步函数；调用方用 asyncio.to_thread 包，避免阻塞事件循环）。
 
@@ -190,6 +275,7 @@ def run_sync(
             "scripts": script_meta,
             "errors": errors,
         }
+        result["log_id"] = _write_log(result, trigger=trigger, account=account, keep=keep_logs)
         _state["last_result"] = result
         _state["last_run_at"] = result["ended_at"]
         _state["last_run_date"] = ended.date()
@@ -208,13 +294,16 @@ def run_sync(
     except Exception as e:  # noqa: BLE001
         _state["last_error"] = str(e)
         log.exception("模型同步异常")
-        return {
+        err_result = {
             "ok": False, "apply": bool(apply),
             "started_at": started.isoformat(timespec="seconds"),
             "ended_at": datetime.now().isoformat(timespec="seconds"),
             "duration_ms": 0, "providers": {}, "summary": {},
             "scripts": {}, "errors": [str(e)],
         }
+        err_result["log_id"] = _write_log(err_result, trigger=trigger, account=account, keep=keep_logs)
+        _state["last_result"] = err_result
+        return err_result
     finally:
         _state["running"] = False
 
@@ -231,6 +320,7 @@ def status_dict(cfg) -> dict[str, Any]:
         "schedule": sched,
         "apply_default": apply,
         "providers": list(getattr(ms, "providers", []) or []) if ms else [],
+        "keep_logs": int(getattr(ms, "keep_logs", 30) or 30) if ms else 30,
         "next_run_at": nxt.isoformat(timespec="seconds") if nxt else None,
         "running": _state["running"],
         "last_run_at": _state["last_run_at"],
@@ -300,7 +390,9 @@ async def model_sync_loop(cfg_getter: Callable[[], Any]) -> None:
             if due and not _state["running"]:
                 log.info("到达定时同步时刻 %s，开始同步模型（apply=%s）", ms.schedule, ms.apply)
                 providers = list(ms.providers or [])
-                await asyncio.to_thread(run_sync, providers, ms.apply, ms.timeout)
+                await asyncio.to_thread(
+                    run_sync, providers, ms.apply, ms.timeout,
+                    "schedule", "system", int(getattr(ms, "keep_logs", 30) or 30))
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001

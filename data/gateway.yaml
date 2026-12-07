@@ -595,5 +595,6 @@ model_sync:
   providers: []            # 参与同步的供应商；空 = 全部（opencode/agnes/dots/onemin）
   apply: true              # true = 抓到差异直接落盘（脚本自带备份+回读校验）；false = 只报告
   timeout: 600             # 单次同步超时秒数
+  keep_logs: 30             # 同步日志保留份数（每次同步一份，超出按时间删旧）
 auth:
   session_ttl_minutes: 1440

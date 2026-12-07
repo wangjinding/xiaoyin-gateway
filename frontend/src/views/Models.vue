@@ -22,9 +22,10 @@
                ? t('models.syncAutoOn', { s: syncStatus.schedule })
                : t('models.syncAutoOff') }}
           </span>
+          <el-button size="small" @click="openLogs()">{{ t('models.syncLogsBtn') }}</el-button>
           <el-button size="small" @click="openSyncCfg()">{{ t('models.syncCfgBtn') }}</el-button>
-          <el-button type="primary" size="small" @click="openSync()">
-            {{ t('models.syncBtn') }}
+          <el-button type="primary" size="small" :loading="syncLoading" @click="runSync()">
+            {{ t('models.syncNow') }}
           </el-button>
         </div>
       </div>
@@ -33,6 +34,9 @@
         <span>{{ t('models.syncNext', { t: fmtSyncTime(syncStatus && syncStatus.next_run_at) }) }}</span>
         <span v-if="syncStatus && syncStatus.running" class="sync-running">
           {{ t('models.syncRunning') }}
+        </span>
+        <span v-if="lastSummary" class="sync-sum-inline">
+          {{ t('models.syncLastResult', lastSummary) }}
         </span>
         <span v-if="syncStatus && syncStatus.last_error" class="sync-err">
           {{ t('models.syncLastErr', { e: syncStatus.last_error }) }}
@@ -258,49 +262,6 @@
       </div>
     </div>
 
-    <!-- 同步弹窗：选供应商 + 选模式（检测/落盘）→ 结果表 -->
-    <el-dialog v-model="syncOpen" :title="t('models.syncTitle')" width="720px" destroy-on-close>
-      <div class="sync-form">
-        <div class="sync-label">{{ t('models.syncProviders') }}</div>
-        <el-checkbox-group v-model="syncPicked">
-          <el-checkbox v-for="p in SYNC_PROVIDERS" :key="p.key" :value="p.key">{{ p.name }}</el-checkbox>
-        </el-checkbox-group>
-
-        <div class="sync-label">{{ t('models.syncMode') }}</div>
-        <el-radio-group v-model="syncApply">
-          <el-radio :value="false">{{ t('models.syncDry') }}</el-radio>
-          <el-radio :value="true">{{ t('models.syncApply') }}</el-radio>
-        </el-radio-group>
-        <div class="sync-tip">{{ t('models.syncApplyHint') }}</div>
-      </div>
-
-      <div v-if="syncResult" class="sync-result">
-        <div class="sync-sum">
-          {{ t('models.syncSummary', {
-               a: syncResult.summary.added, r: syncResult.summary.removed,
-               c: syncResult.summary.changed, ms: syncResult.duration_ms }) }}
-        </div>
-        <el-table :data="syncRows" size="small" :empty-text="t('common.empty')">
-          <el-table-column prop="provider" :label="t('models.provider')" min-width="110" />
-          <el-table-column prop="cfg" :label="t('models.syncCfg')" width="90" />
-          <el-table-column prop="added" :label="t('models.syncAdded')" width="90" />
-          <el-table-column prop="removed" :label="t('models.syncRemoved')" width="90" />
-          <el-table-column prop="changed" :label="t('models.syncChanged')" width="90" />
-          <el-table-column prop="sample" :label="t('models.syncSample')" min-width="220" show-overflow-tooltip />
-        </el-table>
-        <div v-if="syncResult.errors && syncResult.errors.length" class="sync-err">
-          {{ syncResult.errors.join('；') }}
-        </div>
-      </div>
-
-      <template #footer>
-        <el-button @click="syncOpen = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" :loading="syncLoading" @click="runSync()">
-          {{ t('models.syncStart') }}
-        </el-button>
-      </template>
-    </el-dialog>
-
     <!-- 定时同步设置（仅管理员）：开关 / 每天时刻 / 默认模式 / 参与供应商 -->
     <el-dialog v-model="syncCfgOpen" :title="t('models.syncCfgTitle')" width="480px" destroy-on-close>
       <el-form label-width="96px" size="default">
@@ -325,10 +286,64 @@
           </el-checkbox-group>
           <div class="sync-cfg-tip" style="width: 100%">{{ t('models.syncCfgProvidersHint') }}</div>
         </el-form-item>
+        <el-form-item :label="t('models.syncCfgKeepLogs')">
+          <el-input-number v-model="syncCfg.keep_logs" :min="1" :max="500" :step="5" />
+          <span class="sync-cfg-tip">{{ t('models.syncCfgKeepLogsHint') }}</span>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="syncCfgOpen = false">{{ t('common.cancel') }}</el-button>
         <el-button type="primary" :loading="syncCfgSaving" @click="saveSyncCfg()">{{ t('common.save') }}</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 同步日志（仅管理员）：持久化在 data/model_sync_logs/，保留份数由设置控制 -->
+    <el-dialog v-model="logsOpen" :title="t('models.syncLogsTitle')" width="880px" destroy-on-close>
+      <div class="sync-sum" style="margin-bottom:10px">
+        {{ t('models.syncLogsHint', { n: syncStatus && syncStatus.keep_logs ? syncStatus.keep_logs : 30 }) }}
+      </div>
+      <el-table :data="logs" size="small" :empty-text="t('common.empty')"
+                highlight-current-row style="cursor:pointer" @row-click="showLog">
+        <el-table-column prop="started_at" :label="t('models.syncLogTime')" width="160">
+          <template #default="{ row }">{{ fmtSyncTime(row.started_at) }}</template>
+        </el-table-column>
+        <el-table-column :label="t('models.syncLogTrigger')" width="90">
+          <template #default="{ row }">
+            {{ row.trigger === 'schedule' ? t('models.syncLogAuto') : t('models.syncLogManual') }}
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('models.syncLogMode')" width="100">
+          <template #default="{ row }">
+            <span class="pill" :class="row.apply ? 'warn' : 'mute'">
+              {{ row.apply ? t('models.syncApplyShort') : t('models.syncDryShort') }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('models.syncLogResult')" width="90">
+          <template #default="{ row }">
+            <span class="pill" :class="row.ok ? 'ok' : 'err'">
+              {{ row.ok ? t('models.syncOk') : t('models.syncFailShort') }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('models.syncLogDiff')" min-width="170">
+          <template #default="{ row }">
+            <span class="muted-2">
+              +{{ row.summary.added || 0 }} / −{{ row.summary.removed || 0 }} / ~{{ row.summary.changed || 0 }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('models.syncLogDuration')" width="90">
+          <template #default="{ row }">{{ row.duration_ms }} ms</template>
+        </el-table-column>
+      </el-table>
+      <div v-if="logDetail" class="sync-log-detail">
+        <div class="sync-label" style="margin-top:4px">{{ t('models.syncLogDetail') }}</div>
+        <pre class="sync-log-pre">{{ logDetailText }}</pre>
+      </div>
+      <template #footer>
+        <el-button @click="logsOpen = false">{{ t('common.cancel') }}</el-button>
+        <el-button @click="openLogs()">{{ t('common.refresh') }}</el-button>
       </template>
     </el-dialog>
   </div>
@@ -746,47 +761,25 @@ const renewText = computed(() => {
   return `${fmtRemain(t - nowTick.value)} · ${abs}`
 })
 
-// ── 模型清单同步（2026-12-07 新增，仅管理员）────────────────────────
-//   后端把 scripts/sync_models.py + sync_onemin.py 包成两个接口：
-//     GET  /api/models/sync/status   → 开关/定时/上次结果
-//     POST /api/models/sync          → 手动触发（providers + apply）
-//   默认 apply=false（只检测）是安全默认：落盘会改 gateway.yaml，必须显式选。
+// ── 模型清单同步（2026-12-07，仅管理员）──────────────────────────────
+//   配置统一放在「设置」里（定时开关/时刻/模式/供应商/日志份数）；
+//   卡片上的「立即同步」直接执行一次（不再重复让用户选供应商/模式）。
 const SYNC_PROVIDERS = [
   { key: 'opencode', name: 'OpenCode Go' },
   { key: 'agnes', name: 'Agnes AI' },
   { key: 'dots', name: 'Dots AI' },
   { key: 'onemin', name: '1min.AI' },
 ]
-const syncOpen = ref(false)
 const syncLoading = ref(false)
-const syncPicked = ref<string[]>(SYNC_PROVIDERS.map((p) => p.key))
-const syncApply = ref(false)
 const syncStatus = ref<any>(null)
-const syncResult = ref<any>(null)
 
-// 结果表：把后端 {providers:{key:{added,removed,*_drift}}} 摊平成一行一个供应商
-const syncRows = computed(() => {
-  const r = syncResult.value
-  if (!r || !r.providers) return []
-  return Object.entries(r.providers).map(([key, pv]: [string, any]) => {
-    const changed = ['protocol_drift', 'free_drift', 'ctx_drift', 'price_drift']
-      .reduce((n, k) => n + ((pv && pv[k] && pv[k].length) || 0), 0)
-    const added = (pv && pv.added) || []
-    const removed = (pv && pv.removed) || []
-    const sample = [
-      ...added.slice(0, 3).map((x: any) => '+ ' + (typeof x === 'string' ? x : x.id)),
-      ...removed.slice(0, 2).map((x: any) => '- ' + (typeof x === 'string' ? x : (x.id || x))),
-    ].join('  ')
-    const meta = SYNC_PROVIDERS.find((p) => p.key === key)
-    return {
-      provider: meta ? meta.name : key,
-      cfg: pv ? (pv.cfg_count ?? pv.cfg_total ?? '-') : '-',
-      added: added.length,
-      removed: removed.length,
-      changed,
-      sample: sample || '—',
-    }
-  })
+// 上次同步结果摘要（卡片上用）
+const lastSummary = computed(() => {
+  const r = syncStatus.value && syncStatus.value.last_result
+  if (!r || !r.summary) return null
+  return {
+    a: r.summary.added || 0, r: r.summary.removed || 0, c: r.summary.changed || 0,
+  }
 })
 
 function fmtSyncTime(v: any): string {
@@ -795,29 +788,19 @@ function fmtSyncTime(v: any): string {
 }
 
 async function loadSyncStatus() {
-  try { syncStatus.value = await api('/api/models/sync/status') } catch { /* 非 admin 或无权限：静默 */ }
+  try { syncStatus.value = await api('/api/models/sync/status') } catch { /* 非 admin：静默 */ }
 }
 
-function openSync() {
-  syncResult.value = null
-  syncOpen.value = true
-  loadSyncStatus()
-}
-
+// 「立即同步」：直接按设置里的模式与供应商跑一次
 async function runSync() {
   if (syncLoading.value) return
-  if (!syncPicked.value.length) { ElMessage.warning(t('models.syncPickAtLeastOne')); return }
   syncLoading.value = true
   try {
-    syncResult.value = await api('/api/models/sync', {
-      method: 'POST',
-      body: JSON.stringify({ providers: syncPicked.value, apply: syncApply.value }),
-    })
-    const sum = (syncResult.value && syncResult.value.summary) || {}
-    if (syncResult.value && syncResult.value.ok) {
+    const r = await api('/api/models/sync', { method: 'POST', body: '{}' })
+    const sum = (r && r.summary) || {}
+    if (r && r.ok) {
       ElMessage.success(t('models.syncDone', { a: sum.added || 0, r: sum.removed || 0 }))
-      // 落盘后模型清单可能变了，刷新页面数据
-      if (syncApply.value) await load()
+      await load()
     } else {
       ElMessage.error(t('models.syncFailed'))
     }
@@ -829,11 +812,45 @@ async function runSync() {
   }
 }
 
-// ── 定时同步设置（2026-12-07）：改 gateway.yaml 的 model_sync 段 ──
+// ── 同步日志（持久化，可查询）──
+const logsOpen = ref(false)
+const logs = ref<any[]>([])
+const logDetail = ref<any>(null)
+const logDetailText = computed(() => logDetail.value
+  ? JSON.stringify(logDetail.value.summary || {}, null, 2) + '\n\n'
+    + Object.entries(logDetail.value.providers || {}).map(([k, v]: [string, any]) => {
+        const added = (v && v.added) || []
+        const removed = (v && v.removed) || []
+        return `${k}: +${added.length} / -${removed.length}\n`
+          + added.slice(0, 8).map((x: any) => '  + ' + (typeof x === 'string' ? x : (x.id || ''))).join('\n')
+          + (removed.length ? '\n' + removed.slice(0, 8).map((x: any) => '  - ' + (typeof x === 'string' ? x : (x.id || x))).join('\n') : '')
+      }).join('\n')
+  : '')
+
+async function openLogs() {
+  logsOpen.value = true
+  logDetail.value = null
+  try {
+    const r = await api('/api/models/sync/logs?limit=100')
+    logs.value = (r && r.logs) || []
+  } catch (e: any) {
+    ElMessage.error(errText(e))
+  }
+}
+
+async function showLog(row: any) {
+  try {
+    logDetail.value = await api('/api/models/sync/logs/' + encodeURIComponent(row.id))
+  } catch (e: any) {
+    ElMessage.error(errText(e))
+  }
+}
+
+// ── 定时同步设置（改 gateway.yaml 的 model_sync 段）──
 const syncCfgOpen = ref(false)
 const syncCfgSaving = ref(false)
-const syncCfg = ref<{ enabled: boolean; schedule: string; apply: boolean; providers: string[] }>({
-  enabled: true, schedule: '00:00', apply: true, providers: [],
+const syncCfg = ref<{ enabled: boolean; schedule: string; apply: boolean; providers: string[]; keep_logs: number }>({
+  enabled: true, schedule: '00:00', apply: true, providers: [], keep_logs: 30,
 })
 
 function openSyncCfg() {
@@ -843,6 +860,7 @@ function openSyncCfg() {
     schedule: st.schedule || '00:00',
     apply: st.apply_default !== false,
     providers: Array.isArray(st.providers) ? [...st.providers] : [],
+    keep_logs: Number(st.keep_logs || 30),
   }
   syncCfgOpen.value = true
   if (!syncStatus.value) loadSyncStatus()
@@ -999,4 +1017,12 @@ onUnmounted(() => {
 .sync-result { margin-top: 14px; }
 .sync-sum { font-size: 12.5px; color: var(--muted-2); margin-bottom: 8px; }
 .sync-cfg-tip { font-size: 11.5px; color: var(--muted-2); margin-left: 8px; line-height: 1.5; }
+.sync-sum-inline { color: var(--muted-2); }
+.sync-log-detail { margin-top: 12px; }
+.sync-log-pre {
+  max-height: 240px; overflow: auto; margin: 4px 0 0; padding: 10px 12px;
+  background: var(--bg-2, #f6f7f9); border-radius: 8px;
+  font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted);
+  white-space: pre-wrap; word-break: break-all;
+}
 </style>

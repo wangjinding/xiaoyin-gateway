@@ -322,7 +322,8 @@ class ModelSyncConfig:
     - `schedule`：每日执行时刻 `HH:MM`（24 小时制，服务器本地时区）。
     - `providers`：参与的供应商 key；空列表 = 全部支持的供应商。
     - `apply`：True = 抓到差异直接落盘（脚本自带备份 + 回读校验）；False = 只报告。
-    - `timeout`：单次同步的超时秒数（脚本要访问多家上游，且 possible 慢）。
+    - `timeout`：单次同步的超时秒数（脚本要访问多家上游，可能慢）。
+    - `keep_logs`：同步日志保留份数（每次同步一份，默认 30，超出按时间删旧的）。
     """
 
     enabled: bool = True
@@ -330,6 +331,7 @@ class ModelSyncConfig:
     providers: list[str] = field(default_factory=list)
     apply: bool = True
     timeout: int = 600
+    keep_logs: int = 30
 
 
 @dataclass
@@ -749,6 +751,7 @@ def _parse_model_sync(pval: dict[str, Any]) -> ModelSyncConfig:
         providers=provs,
         apply=_opt_bool(d.get("apply"), "model_sync.apply", True),
         timeout=_opt_int(d.get("timeout"), "model_sync.timeout", 600, minimum=30),
+        keep_logs=_opt_int(d.get("keep_logs"), "model_sync.keep_logs", 30, minimum=1),
     )
 
 
