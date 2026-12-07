@@ -22,6 +22,7 @@
                ? t('models.syncAutoOn', { s: syncStatus.schedule })
                : t('models.syncAutoOff') }}
           </span>
+          <el-button size="small" @click="openSyncCfg()">{{ t('models.syncCfgBtn') }}</el-button>
           <el-button type="primary" size="small" @click="openSync()">
             {{ t('models.syncBtn') }}
           </el-button>
@@ -293,10 +294,41 @@
       </div>
 
       <template #footer>
-        <el-button @click="syncOpen = false">{{ t('common.close') }}</el-button>
+        <el-button @click="syncOpen = false">{{ t('common.cancel') }}</el-button>
         <el-button type="primary" :loading="syncLoading" @click="runSync()">
           {{ t('models.syncStart') }}
         </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 定时同步设置（仅管理员）：开关 / 每天时刻 / 默认模式 / 参与供应商 -->
+    <el-dialog v-model="syncCfgOpen" :title="t('models.syncCfgTitle')" width="480px" destroy-on-close>
+      <el-form label-width="96px" size="default">
+        <el-form-item :label="t('models.syncCfgEnabled')">
+          <el-switch v-model="syncCfg.enabled" />
+          <span class="sync-cfg-tip">{{ t('models.syncCfgEnabledHint') }}</span>
+        </el-form-item>
+        <el-form-item :label="t('models.syncCfgTime')">
+          <el-time-picker v-model="syncCfg.schedule" format="HH:mm" value-format="HH:mm"
+                          :clearable="false" :disabled="!syncCfg.enabled" style="width: 140px" />
+          <span class="sync-cfg-tip">{{ t('models.syncCfgTimeHint') }}</span>
+        </el-form-item>
+        <el-form-item :label="t('models.syncCfgMode')">
+          <el-radio-group v-model="syncCfg.apply">
+            <el-radio :value="false">{{ t('models.syncDry') }}</el-radio>
+            <el-radio :value="true">{{ t('models.syncApply') }}</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item :label="t('models.syncCfgProviders')">
+          <el-checkbox-group v-model="syncCfg.providers">
+            <el-checkbox v-for="p in SYNC_PROVIDERS" :key="p.key" :value="p.key">{{ p.name }}</el-checkbox>
+          </el-checkbox-group>
+          <div class="sync-cfg-tip" style="width: 100%">{{ t('models.syncCfgProvidersHint') }}</div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="syncCfgOpen = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" :loading="syncCfgSaving" @click="saveSyncCfg()">{{ t('common.save') }}</el-button>
       </template>
     </el-dialog>
   </div>
@@ -797,6 +829,44 @@ async function runSync() {
   }
 }
 
+// ── 定时同步设置（2026-12-07）：改 gateway.yaml 的 model_sync 段 ──
+const syncCfgOpen = ref(false)
+const syncCfgSaving = ref(false)
+const syncCfg = ref<{ enabled: boolean; schedule: string; apply: boolean; providers: string[] }>({
+  enabled: true, schedule: '00:00', apply: true, providers: [],
+})
+
+function openSyncCfg() {
+  const st: any = syncStatus.value || {}
+  syncCfg.value = {
+    enabled: !!st.enabled,
+    schedule: st.schedule || '00:00',
+    apply: st.apply_default !== false,
+    providers: Array.isArray(st.providers) ? [...st.providers] : [],
+  }
+  syncCfgOpen.value = true
+  if (!syncStatus.value) loadSyncStatus()
+}
+
+async function saveSyncCfg() {
+  if (syncCfgSaving.value) return
+  syncCfgSaving.value = true
+  try {
+    const r = await api('/api/models/sync/config', {
+      method: 'PUT',
+      body: JSON.stringify(syncCfg.value),
+    })
+    if (r && r.config) syncStatus.value = r.config
+    ElMessage.success(t('models.syncCfgSaved'))
+    syncCfgOpen.value = false
+    await loadSyncStatus()
+  } catch (e: any) {
+    ElMessage.error(errText(e))
+  } finally {
+    syncCfgSaving.value = false
+  }
+}
+
 onMounted(async () => {
   await load()
   await loadOcUsage()
@@ -919,7 +989,7 @@ onUnmounted(() => {
 .alias-warn { color: var(--warn); }
 
 /* 模型同步（2026-12-07）：卡片 + 弹窗内的表单与结果表 */
-.sync-card { margin-bottom: var(--gap); }
+.sync-card { margin-top: var(--gap-lg); }   /* 与上方 KPI 卡片拉开间距（.page 没有统一子元素间距） */
 .sync-meta { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12px; color: var(--muted-2); }
 .sync-running { color: var(--blue, #3a7bfc); }
 .sync-err { color: var(--warn); font-size: 12px; }
@@ -928,4 +998,5 @@ onUnmounted(() => {
 .sync-tip { font-size: 11.5px; color: var(--muted-2); line-height: 1.6; }
 .sync-result { margin-top: 14px; }
 .sync-sum { font-size: 12.5px; color: var(--muted-2); margin-bottom: 8px; }
+.sync-cfg-tip { font-size: 11.5px; color: var(--muted-2); margin-left: 8px; line-height: 1.5; }
 </style>

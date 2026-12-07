@@ -43,7 +43,7 @@ from app.adapters import create_adapter
 from app.circuit import CircuitBreakerRegistry
 from app.config import (ConfigError, GatewayConfig, load_config, validate_warnings,
                         PROTOCOL_CHAT, PROTOCOL_MESSAGES, PROTOCOL_RESPONSES, PROTOCOLS,
-                        ALIAS_PROTOCOLS)
+                        ALIAS_PROTOCOLS, SYNCABLE_PROVIDERS)
 from app import calllog
 from app.metrics import (Metrics, AccessLog, RateLimiter, BODY_BY_RID, RID, _BODY_MAX,
                          video_poll_push, video_polls,
@@ -4608,6 +4608,105 @@ async def models_sync_run(request: Request, _auth=Depends(require_auth)):
                 request.state.account, providers or "全部", apply_flag)
     result = await asyncio.to_thread(_model_run_sync, providers, apply_flag, timeout)
     return result
+
+
+def _replace_model_sync_section(text: str, vals: dict) -> str:
+    """在 gateway.yaml 文本里原地替换 `model_sync:` 段，其余原文（含注释）一字不动。
+
+    只做文本级替换：该段是我们自己写的固定 5 个键，结构化重渲染会冲掉别的手写注释。
+    找不到该段时追加到文件末尾（顶层）。
+    """
+    enabled = "true" if vals["enabled"] else "false"
+    apply_v = "true" if vals["apply"] else "false"
+    provs = vals.get("providers") or []
+    prov_line = "  providers: [" + ", ".join(provs) + "]\n" if provs else "  providers: []\n"
+    block = [
+        "# 模型清单同步（仅管理员可见/可操作）\n",
+        "#   复用 scripts/sync_models.py（opencode/agnes/dots）+ scripts/sync_onemin.py（onemin）\n",
+        "model_sync:\n",
+        f"  enabled: {enabled}\n",
+        f'  schedule: "{vals["schedule"]}"\n',
+        prov_line,
+        f"  apply: {apply_v}\n",
+        f"  timeout: {int(vals.get('timeout') or 600)}\n",
+    ]
+    lines = text.splitlines(keepends=True)
+    start = None
+    for i, ln in enumerate(lines):
+        if re.match(r"^model_sync:\s*(#.*)?$", ln):
+            start = i
+            break
+    if start is None:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        return "".join(lines + ["\n"] + block)
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        if re.match(r"^[A-Za-z_][\w-]*:", lines[j]):
+            end = j
+            break
+    lines[start:end] = block
+    return "".join(lines)
+
+
+@app.put("/api/models/sync/config")
+async def models_sync_config_put(request: Request, _auth=Depends(require_auth)):
+    """保存定时同步设置（仅管理员 + 网页会话）：开关 / 每天时刻 / 模式 / 参与供应商。
+
+    流程与 /config 保存一致：文本层改段 → YAML 回读校验 → 备份+原子写盘 → 切运行态，
+    校验不过直接 400 且不写盘。
+    """
+    _require_admin(request)
+    _require_session(request)
+    body = await _json_object(request)
+
+    enabled = body.get("enabled")
+    if not isinstance(enabled, bool):
+        raise HTTPException(400, "enabled 必须是布尔值")
+    apply_flag = body.get("apply")
+    if not isinstance(apply_flag, bool):
+        raise HTTPException(400, "apply 必须是布尔值")
+    schedule = str(body.get("schedule") or "00:00").strip()
+    if not re.fullmatch(r"\d{1,2}:\d{2}", schedule):
+        raise HTTPException(400, "schedule 必须是 HH:MM 格式")
+    hh_s, mm_s = schedule.split(":")
+    if not (0 <= int(hh_s) <= 23 and 0 <= int(mm_s) <= 59):
+        raise HTTPException(400, "schedule 时间不合法（00:00 - 23:59）")
+    schedule = f"{int(hh_s):02d}:{int(mm_s):02d}"
+
+    raw_provs = body.get("providers")
+    if raw_provs is not None and not isinstance(raw_provs, list):
+        raise HTTPException(400, "providers 必须是字符串数组")
+    providers: list[str] = []
+    for x in raw_provs or []:
+        if isinstance(x, str) and x.strip():
+            k = x.strip().lower()
+            if k not in SYNCABLE_PROVIDERS:
+                raise HTTPException(400, f"不支持的供应商：{k}")
+            if k not in providers:
+                providers.append(k)
+
+    old_cfg = _cfg()
+    text = await asyncio.to_thread(Path(CONFIG_PATH).read_text, encoding="utf-8")
+    new_text = _replace_model_sync_section(text, {
+        "enabled": enabled, "schedule": schedule, "providers": providers,
+        "apply": apply_flag, "timeout": getattr(old_cfg.model_sync, "timeout", 600),
+    })
+    try:
+        raw_new = yaml.safe_load(new_text)
+        if not isinstance(raw_new, dict):
+            raise ConfigError("model_sync 保存后配置顶层不是映射")
+        new_cfg, warns = gw_settings.parse_and_validate(raw_new)
+    except ConfigError as e:
+        raise HTTPException(400, str(e))
+    info = await _offload(gw_settings.write_config, CONFIG_PATH, new_text)
+    await _apply_config(new_cfg, source=f"同步设置保存（{request.state.account}）")
+    _state["mtime"] = _config_mtime()
+    log.warning("模型同步设置已由 %s 保存：enabled=%s schedule=%s apply=%s providers=%s",
+                request.state.account, enabled, schedule, apply_flag, providers or "全部")
+    return {"status": "ok", "config": _model_sync_status(new_cfg), "warnings": warns,
+            "path": info.get("path", str(CONFIG_PATH)), "backup": info.get("backup", ""),
+            "mtime": _state["mtime"]}
 
 
 @app.get("/api/models/sync/status")

@@ -146,7 +146,8 @@ def run_sync(
                 "error": res.get("error"),
             }
             if not res.get("ok"):
-                errors.append(f"{rel}: {res.get('error')}")
+                detail = (res.get("stderr") or res.get("stdout_tail") or "").strip()
+                errors.append(f"{rel}: {res.get('error')}" + (f" | {detail[-300:]}" if detail else ""))
                 continue
             data = res.get("data")
             # sync_models.py 返回 {provider: {...}}；sync_onemin.py 返回 {provider: "onemin", ...}
@@ -229,6 +230,7 @@ def status_dict(cfg) -> dict[str, Any]:
         "enabled": enabled,
         "schedule": sched,
         "apply_default": apply,
+        "providers": list(getattr(ms, "providers", []) or []) if ms else [],
         "next_run_at": nxt.isoformat(timespec="seconds") if nxt else None,
         "running": _state["running"],
         "last_run_at": _state["last_run_at"],
@@ -269,6 +271,21 @@ async def model_sync_loop(cfg_getter: Callable[[], Any]) -> None:
       · 配置每轮重读：页面上关掉开关立即生效（不会因为任务已创建而继续跑）。
     """
     await asyncio.sleep(20)  # 启动后先缓一下，别和启动期的热加载抢
+    # ⚠ 修复（2026-12-07 实测发现）：进程若在目标时刻之后启动，原逻辑会**立刻补跑一次**
+    #   并直接写盘（apply=true）——「重启网关」就变成了一次意外的配置同步。这里显式跳过：
+    #   已经过了今天的点就记成今天已跑，等明天那个点。
+    try:
+        _ms0 = getattr(cfg_getter(), "model_sync", None)
+        if _ms0 is not None and getattr(_ms0, "enabled", False):
+            _hh, _mm = _schedule_hm(_ms0.schedule)
+            _now0 = datetime.now()
+            _target0 = _now0.replace(hour=_hh, minute=_mm, second=0, microsecond=0)
+            if _now0 >= _target0:
+                _state["last_run_date"] = _now0.date()
+                log.info("启动时已过今日同步时刻 %s，跳过今日补跑（明天 %s 再跑）",
+                         _ms0.schedule, _ms0.schedule)
+    except Exception:  # noqa: BLE001
+        log.exception("定时同步初始化检查失败（不影响后续循环）")
     while True:
         try:
             cfg = cfg_getter()
