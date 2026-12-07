@@ -1010,7 +1010,17 @@ def _set_context(seg: list[str], ctx: int, out_tok: int, date: str) -> list[str]
             continue
         key = m.group(1)
         seen.add(key)
-        tail = ln.split("#", 1)[1] if "#" in ln else f"  # 同步 {date}（scripts/sync_models.py）"
+        # ⚠ 修复（2026-12-07，实测 --apply 生成坏 YAML）：两个坑
+        #   ① 原行没有注释时，fallback 的 tail 没带换行 —— 替换后本行与下一行被拼成一行，
+        #      生成 `context_window: …      max_output_tokens: …      protocols:` 这种非法 YAML
+        #      （回读校验拦住、未写盘，但同步永远失败）；
+        #   ② fallback 的 tail 自己带了个 `#`，外层模板又加 `#` → 生成 `#  # 同步…` 双重井号。
+        if "#" in ln:
+            tail = ln.split("#", 1)[1]
+            if not tail.endswith("\n"):
+                tail += "\n"
+        else:
+            tail = f" 同步 {date}（scripts/sync_models.py）\n"
         seg[i] = f"{pad}{key}: {want[key]}    #{tail}"
     missing = [k for k in want if k not in seen]
     if missing:
