@@ -608,6 +608,21 @@ curl "http://localhost:8808/v1/videos/<video_id>?model=agnes-video-2.5-flash&wai
 
 响应带 `provider` / `provider_name` / `served_model` / `estimated_cost_cny` / `x_request_id` 字段。
 
+## 对话页按协议线自适应（2026-12-07）
+
+网关坚持「不做跨格式转换」：模型不支持入站协议线就返回 400。但控制台的对话页会在**客户端侧**
+按所选模型声明的 `protocols` 自动挑一条可用的线并发到对应端点，把响应统一转成 OpenAI chat 形状渲染：
+
+| 模型支持 | 对话页请求的端点 |
+|---|---|
+| `chat/completions` | `POST /v1/chat/completions` |
+| `responses`（如 muse-spark-1.x-contributor、gpt-6-luna、grok-4.7） | `POST /v1/responses` |
+| `messages`（如 claude-haiku-5-5、qwen4-max） | `POST /v1/messages` |
+
+优先级 chat → responses → messages。对话页左上角会显示本次实际使用的协议线标签。
+这**不是网关在转格式**：请求确实发到了该模型原生支持的端点，只是页面帮用户把请求/响应字段
+翻译成自己认识的形状。
+
 ## 模型清单同步（v2.10.0 新增，仅管理员）
 
 「模型与供应商」页顶部新增「同步模型」卡片：**仅 admin 可见**，支持手动触发与每日定时。

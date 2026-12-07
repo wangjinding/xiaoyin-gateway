@@ -26,6 +26,8 @@
             <div class="pv-i">
               <span class="nm">{{ t('chat.model') }}</span>
               <span class="st code">{{ params.model }}</span>
+              <!-- 2026-12-07：显示本次会走哪条协议线（chat / responses / messages） -->
+              <span class="pill proto-line" :title="t('chat.protocolHint')">{{ currentProtocol }}</span>
             </div>
             <div class="pv-i">
               <span class="nm">Tokens</span>
@@ -265,7 +267,10 @@ import { useI18n } from 'vue-i18n'
 import { api } from '../api'
 import Icon from '../components/Icon.vue'
 import { renderMarkdown } from '../lib/markdown'
-import { streamChat, chatOnce, buildPayloadMessages, nextId, seekId, type ChatMessage } from '../lib/chat'
+import {
+  streamChatByProtocol, chatOnceByProtocol, pickProtocol, buildPayloadMessages,
+  nextId, seekId, type ChatMessage, type Protocol,
+} from '../lib/chat'
 import { getChatDefaults } from '../lib/settings'
 import { pullHistory, pushHistory } from '../lib/history'
 import { stamp } from '../lib/download'
@@ -310,6 +315,13 @@ const visionOk = computed(() => {
   return !!m?.vision
 })
 const firstVisionModel = computed(() => visionModels.value[0] || '')
+// 2026-12-07（老板要求）：按模型协议线自适应 —— 对话页以前固定走 /v1/chat/completions，
+//   选到只支持 responses（muse-spark / gpt-6-luna 等）或 messages（claude-haiku 等）的模型
+//   会被网关 400。现在按模型声明挑一条可用的线，请求发到对应端点，响应统一转成 chat 形状。
+const currentProtocol = computed<Protocol>(() => {
+  const m = textModels.value.find((x) => x.id === params.model)
+  return pickProtocol(m && m.protocols)
+})
 function useVisionModel() {
   if (firstVisionModel.value) params.model = firstVisionModel.value
 }
@@ -636,7 +648,7 @@ async function runOnce(input: string) {
   messages.value.push(reply)
   persist()
   try {
-    const j = await chatOnce(buildPayload())
+    const j = await chatOnceByProtocol(buildPayload(), currentProtocol.value)
     if (j && j.choices && j.choices[0]) {
       reply.content = (j.choices[0].message && j.choices[0].message.content) || ''
     } else {
@@ -693,7 +705,7 @@ async function runStream(_input: string) {
   const fin = () => { reply.streaming = false; streaming.value = false; markEnd(reply.id); persist(); scrollToBottom() }
 
   try {
-    await streamChat(buildPayload(), handle, abortCtrl.signal)
+    await streamChatByProtocol(buildPayload(), handle, abortCtrl.signal, currentProtocol.value)
   } catch (e: any) {
     if (e && e.name === 'AbortError') {
       reply.error = reply.error || t('chat.stopped')
@@ -853,4 +865,7 @@ watch(messages, scrollToBottom, { deep: true })
   /* 底部预留 iPhone 安全区（Home 指示条），否则「发送」按钮会被手势条压住一半 */
   .composer { padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)); }
 }
+
+/* 2026-12-07：协议线标签（对话页按模型自动切换请求端点） */
+.proto-line { margin-left: 6px; font-size: 10px; padding: 1px 7px; letter-spacing: 0; }
 </style>

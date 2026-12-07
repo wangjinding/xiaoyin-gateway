@@ -383,6 +383,7 @@ export default {
     streaming: 'Streaming output',
     system: 'System prompt (prepended to each conversation)',
     loadModelsErr: 'Failed to load models: {msg}',
+    protocolHint: 'The chat page picks the endpoint matching the model protocols (chat/completions, responses or messages)',
     pickModel: 'Pick a model',
   },
   images: {
