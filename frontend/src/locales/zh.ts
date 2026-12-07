@@ -384,6 +384,7 @@ export default {
     system: '系统提示词（每条会话开头注入）',
     loadModelsErr: '加载模型列表失败：{msg}',
     speedChars: ' 字/s',
+    ttft: '首字 {s}s',
     protocolHint: '对话页会按模型支持的协议线自动选择端点（chat/completions、responses 或 messages）',
     pickModel: '选择模型',
   },

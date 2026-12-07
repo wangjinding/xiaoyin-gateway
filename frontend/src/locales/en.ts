@@ -384,6 +384,7 @@ export default {
     system: 'System prompt (prepended to each conversation)',
     loadModelsErr: 'Failed to load models: {msg}',
     speedChars: ' char/s',
+    ttft: 'first token {s}s',
     protocolHint: 'The chat page picks the endpoint matching the model protocols (chat/completions, responses or messages)',
     pickModel: 'Pick a model',
   },

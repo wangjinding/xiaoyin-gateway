@@ -563,17 +563,24 @@ function fmtStamp(ms: number) {
     ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
     : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
 }
-/** 生成速度（tok/s）：用「首个 token 之后」的耗时算输出速度。
- *  排除等首字的时间 —— 思考型模型的首 token 可能要等几秒，算进去会把速度显得很慢。 */
+/** 端到端速度（tok/s）= 输出 token ÷ 总耗时。
+ *  2026-12-07 修正口径：上一版用「排除首字等待」的生成阶段速度，思考型模型会出现
+ *  2147 tok/s 这种虚高数字（实测 muse-spark 想了 10s、随后 0.47s 喷完 1007 token）——
+ *  数字没错但和用户体感完全脱节。改成端到端口径才是「你等了多久、出了多少」。
+ *  首字延迟另给一个数字（见 ttftText），让人知道时间花在"想"还是"写"。 */
 function genSpeed(m: ChatMessage, s: { at: number; ms?: number; firstAt?: number } | undefined): number | null {
   if (!s || s.ms == null) return null
   const ct = m.usage?.completion_tokens
-  if (!ct || ct <= 0) return null
-  const startOffset = s.firstAt != null ? s.firstAt - s.at : 0
-  const genMs = s.ms - startOffset
-  // 生成阶段过短（<150ms）时速度没有参考价值，直接不显示
-  if (genMs < 150) return null
-  return ct / (genMs / 1000)
+  if (!ct || ct <= 0 || s.ms < 150) return null
+  return ct / (s.ms / 1000)
+}
+
+/** 首字延迟（秒）：首 token 到达前的等待。>1s 才显示，短了没意义。 */
+function ttftSec(m: ChatMessage, s: { at: number; ms?: number; firstAt?: number } | undefined): number | null {
+  if (!s || s.firstAt == null) return null
+  const ms = s.firstAt - s.at
+  if (ms < 1000) return null
+  return ms / 1000
 }
 
 /** 流式进行中的实时速度（字符/秒估算，tok 数还没拿到）—— 只为让用户看到「在动、多快」。 */
@@ -594,7 +601,7 @@ function metaText(m: ChatMessage): string {
   if (m.role === 'assistant') {
     if (m.meta?.served) parts.push(m.meta.served)
     if (s && s.ms != null) parts.push((s.ms / 1000).toFixed(1) + 's')
-    // 速度：完成后给精确 tok/s；流式中给实时估算 字/s（liveTick 驱动重渲染）
+    // 速度：完成后给端到端 tok/s（体感口径）；流式中给实时估算 字/s（liveTick 驱动重渲染）
     void liveTick.value
     const sp = genSpeed(m, s)
     if (sp != null) {
@@ -603,6 +610,9 @@ function metaText(m: ChatMessage): string {
       const lv = liveSpeed(m, s)
       if (lv != null) parts.push('≈' + lv.toFixed(0) + t('chat.speedChars'))
     }
+    // 首字延迟：思考型模型的大头时间在这里，单独标出（>1s 才显示）
+    const ttft = ttftSec(m, s)
+    if (ttft != null) parts.push(t('chat.ttft', { s: ttft.toFixed(1) }))
     if (m.usage) parts.push(tokensText(m.usage))
   }
   return parts.join(' · ')
