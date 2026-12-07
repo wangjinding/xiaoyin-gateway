@@ -626,6 +626,34 @@ curl "http://localhost:8808/v1/videos/<video_id>?model=agnes-video-2.5-flash&wai
 
 响应带 `provider` / `provider_name` / `served_model` / `estimated_cost_cny` / `x_request_id` 字段。
 
+## 模型清单同步（v2.10.0 新增，仅管理员）
+
+「模型与供应商」页顶部新增「同步模型」卡片：**仅 admin 可见**，支持手动触发与每日定时。
+
+- **手动**：弹窗里选供应商 + 模式（只检测 / 检测并写入），结果按供应商列出新增、下线、变更条数及示例 id。
+- **定时**：`gateway.yaml` 的 `model_sync` 段控制，默认**每天 00:00 自动执行并落盘**。
+
+```yaml
+model_sync:
+  enabled: true        # 每日自动同步开关
+  schedule: "00:00"    # 每天几点（本地时区 HH:MM）
+  providers: []        # 参与同步的供应商；空 = 全部
+  apply: true          # true=直接落盘（脚本自带备份+回读校验）；false=只报告
+  timeout: 600
+```
+
+**各供应商的同步方式**（2026-12-07 实测，决定了能不能「接口直接同步」）：
+
+| 供应商 | 数据来源 | 接口元数据 | 同步规则 |
+|---|---|---|---|
+| OpenCode Go | `GET https://opencode.ai/inference/go/v1/models`（**无需鉴权**） | 完整：协议线 `api`、上下文 `limit`、价格 `cost`、模态 `modalities`、套餐 `go` | **接口直接同步**，文档只兜底 |
+| Agnes AI | 官方定价页 `.md` + `GET /v1/models` 校验 | 仅 id + `supported_endpoint_types` | 文档给类型/上下文/免费标记，接口发现新增 |
+| Dots AI | 官方文档（SPA，正文在 JS chunk） | 仅 id | 以文档为准，接口只做一致性校验 |
+| 1min.AI | `GET /openai/v1/models`（Bearer） | **仅 id** | 纯接口；跳过与其他供应商重名的 id（否则抢主路由） |
+
+接口：`POST /api/models/sync`（body: `{providers?, apply?}`）、`GET /api/models/sync/status`；两者都要求管理员网页会话。
+实现上**子进程调用** `scripts/sync_models.py` / `scripts/sync_onemin.py`（复用其抓取、diff、写盘校验逻辑，不重写）。
+
 ## 前端 Web 控制台
 
 - 前端由网关托管：`frontend/dist` 由网关挂在 `/web`（同源、公开无密钥），浏览入口

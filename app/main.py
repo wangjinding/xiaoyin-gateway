@@ -59,6 +59,8 @@ from app.feedback import FeedbackStore, FeedbackError, MAX_ENTRIES as FEEDBACK_C
 # 2026-11-19: OpenCode Go 套餐元数据（月度额度 / 是否训练 / 零保留），只用于前端展示
 from app.gomodels import get_go_meta, cache_stamp as gomodels_cache_stamp
 from app.video_owners import VideoOwnerStore
+from app.model_sync import (run_sync as _model_run_sync, status_dict as _model_sync_status,
+                           model_sync_loop as _model_sync_loop)
 from app import settings as gw_settings
 from app.agents import AgentStore, AgentsError
 from app import agents_routes
@@ -228,6 +230,11 @@ async def lifespan(app: FastAPI):
     hot_task = None
     if config.server.hot_reload:
         hot_task = asyncio.create_task(_hot_reload_loop())
+    # 模型清单每日定时同步（2026-12-07 新增；enabled 默认开、每天 00:00，见 model_sync 配置段）。
+    #   任务内每轮重读配置，页面上关掉开关即停手（无需重启）。
+    sync_task = asyncio.create_task(_model_sync_loop(lambda: _cfg()))
+    log.info("模型定时同步任务已启动（enabled=%s, schedule=%s）",
+             _cfg().model_sync.enabled, _cfg().model_sync.schedule)
     # 调用日志落地（2026-10-23）：SQLite + 后台批量写，失败不影响服务
     try:
         await calllog.store.start()
@@ -268,6 +275,12 @@ async def lifespan(app: FastAPI):
             await hot_task            # 第六轮: 消费掉取消，避免 "Task was destroyed but pending"
         except (asyncio.CancelledError, Exception):
             pass
+    # 模型定时同步任务同样要收尾（它是常驻循环，不收会留悬挂 Task）
+    sync_task.cancel()
+    try:
+        await sync_task
+    except (asyncio.CancelledError, Exception):
+        pass
     # 第六轮: 视频异步回调的后台任务也要收尾 —— 此前它们从不受生命周期管理，
     #   关停时被事件循环硬切 → callback_url 静默丢通知（与文档的"异步通知"承诺不符）。
     if _bg_tasks:
@@ -385,7 +398,8 @@ _docs_on = config.server.docs_enabled   # 安全默认关（report: /docs、/ope
 # 2026-09-30: 2.6.1 → 2.7.0（按老板要求整个删除「火山方舟 Coding Plan」供应商：配置/模型/代码/文档/前端下拉/环境变量全清）。
 # 2026-09-30: 2.7.0 → 2.7.1（界面提示白话化：熔断器→供应商自动保护、引擎→运行环境、slug→标识；删 120 个未引用死键）。
 #   ★ 版本号纪律：每次改动都要往上加，小改动加小版本号、大改动加大版本号（README 有专章）。
-VERSION = "2.9.16"
+# 2026-12-07: 2.9.16 → 2.10.0（新增「模型清单同步」：管理员手动触发 + 每日 00:00 定时，仅管理员可见）
+VERSION = "2.10.0"
 
 app = FastAPI(
     title="小银网关",
@@ -4547,6 +4561,60 @@ async def config_get(request: Request, _auth=Depends(require_auth)):
             "mtime": _config_mtime(),
         },
     }
+
+
+# ── 模型清单同步（2026-12-07 新增，仅管理员）─────────────────────────────
+#   把 scripts/sync_models.py + scripts/sync_onemin.py 暴露成 Web 能力。
+#   为什么默认 apply=false：手动点「同步」先看差异是安全默认；要落盘必须显式传 apply=true。
+#   定时同步不在这里配 —— 走 gateway.yaml 的 model_sync 段（现有配置页 YAML 编辑器可改）。
+
+
+def _model_sync_busy() -> bool:
+    """是否有同步正在跑（手动与定时共用同一份状态，避免并发写 gateway.yaml）。"""
+    try:
+        return bool(_model_sync_status(_cfg()).get("running"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+@app.post("/api/models/sync")
+async def models_sync_run(request: Request, _auth=Depends(require_auth)):
+    """手动触发模型清单同步（仅管理员）。
+
+    body:
+      `providers`: 参与同步的供应商 key 数组；省略/空 = 全部支持的四家
+      `apply`:     `false`（默认）只检测并返回差异；`true` 才真正写盘
+    返回：每个供应商的 added / removed / *_drift 明细 + summary。
+    """
+    _require_admin(request)
+    _require_session(request)
+    body = await _json_object(request)
+
+    raw_providers = body.get("providers")
+    if raw_providers is not None and not isinstance(raw_providers, list):
+        raise HTTPException(400, "providers 必须是字符串数组")
+    providers = [x for x in (raw_providers or []) if isinstance(x, str) and x.strip()]
+
+    apply_flag = body.get("apply", False)
+    if not isinstance(apply_flag, bool):
+        raise HTTPException(400, "apply 必须是布尔值")
+
+    if _model_sync_busy():
+        raise HTTPException(409, "已有同步任务正在执行，请稍后再试")
+
+    cfg = _cfg()
+    timeout = int(getattr(cfg.model_sync, "timeout", 600) or 600)
+    log.warning("模型同步由 %s 手动触发（providers=%s, apply=%s）",
+                request.state.account, providers or "全部", apply_flag)
+    result = await asyncio.to_thread(_model_run_sync, providers, apply_flag, timeout)
+    return result
+
+
+@app.get("/api/models/sync/status")
+async def models_sync_status(request: Request, _auth=Depends(require_auth)):
+    """同步状态（仅管理员）：开关、定时时刻、下次运行时间、上次结果。"""
+    _require_admin(request)
+    return _model_sync_status(_cfg())
 
 
 @app.put("/config")

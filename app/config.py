@@ -306,6 +306,32 @@ class DownloadConfig:
     max_bytes: int = 64 * 1024 * 1024                       # 单文件上限（默认 64MB）
 
 
+# 有同步脚本支持的供应商（scripts/sync_models.py 覆盖前三家，scripts/sync_onemin.py 覆盖 onemin）。
+#   同步功能只认这几个 key：其它供应商没有可靠的模型清单来源，列进来只会空转。
+SYNCABLE_PROVIDERS: tuple[str, ...] = ("opencode", "agnes", "dots", "onemin")
+
+
+@dataclass
+class ModelSyncConfig:
+    """模型清单同步（2026-12-07 新增，老板要求：模型与供应商页加「同步模型」）。
+
+    把 `scripts/sync_models.py`（opencode / agnes / dots，接口优先+文档兜底）和
+    `scripts/sync_onemin.py`（1min.AI，纯接口）的可执行能力暴露成管理接口 + 定时任务。
+
+    - `enabled`：每日自动同步总开关（默认开，老板定：每天凌晨 0 点自动执行）。
+    - `schedule`：每日执行时刻 `HH:MM`（24 小时制，服务器本地时区）。
+    - `providers`：参与的供应商 key；空列表 = 全部支持的供应商。
+    - `apply`：True = 抓到差异直接落盘（脚本自带备份 + 回读校验）；False = 只报告。
+    - `timeout`：单次同步的超时秒数（脚本要访问多家上游，且 possible 慢）。
+    """
+
+    enabled: bool = True
+    schedule: str = "00:00"
+    providers: list[str] = field(default_factory=list)
+    apply: bool = True
+    timeout: int = 600
+
+
 @dataclass
 class ServerConfig:
     host: str = "127.0.0.1"
@@ -339,6 +365,7 @@ class GatewayConfig:
     observability: ObservabilityConfig = field(default_factory=ObservabilityConfig)
     pricing: Pricing = field(default_factory=Pricing)
     download: DownloadConfig = field(default_factory=DownloadConfig)
+    model_sync: ModelSyncConfig = field(default_factory=ModelSyncConfig)
     # 第三十一轮: 虚拟模型 id（别名）。键是客户端写的名字（当前就一个 `wjd`），
     #   值是"转发到哪个真实模型"。**不建反向索引**：别名不属于 _model_index，
     #   因为它不是模型 —— 谁想用别名，谁就得显式 resolve_alias()（见 main.py 的三处入口）。
@@ -684,6 +711,47 @@ def _parse_download(pval: dict[str, Any]) -> DownloadConfig:
     )
 
 
+def _parse_model_sync(pval: dict[str, Any]) -> ModelSyncConfig:
+    """解析 `model_sync:` 段（模型清单同步）。
+
+    容错：
+      - `schedule` 接受 `HH:MM` / `H:MM` / `HH:MM:SS`，非法值回落到默认 00:00 并留告警；
+      - `providers` 允许字符串（单个）或列表，统一小写去重；
+      - 只接受当前确实有同步脚本的供应商 key（未知 key 直接忽略，避免定时任务空转）。
+    """
+    import re as _re
+
+    d = pval.get("model_sync", {}) or {}
+    sched = str(d.get("schedule", "00:00") or "00:00").strip()
+    m = _re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", sched)
+    if m:
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            sched = "00:00"
+        else:
+            sched = f"{hh:02d}:{mm:02d}"
+    else:
+        sched = "00:00"
+
+    raw_provs = d.get("providers", []) or []
+    if isinstance(raw_provs, str):
+        raw_provs = [raw_provs]
+    provs: list[str] = []
+    for x in raw_provs:
+        if isinstance(x, str) and x.strip():
+            k = x.strip().lower()
+            if k in SYNCABLE_PROVIDERS and k not in provs:
+                provs.append(k)
+
+    return ModelSyncConfig(
+        enabled=_opt_bool(d.get("enabled"), "model_sync.enabled", True),
+        schedule=sched,
+        providers=provs,
+        apply=_opt_bool(d.get("apply"), "model_sync.apply", True),
+        timeout=_opt_int(d.get("timeout"), "model_sync.timeout", 600, minimum=30),
+    )
+
+
 def validate_config(cfg: GatewayConfig) -> list[str]:
     """结构性校验（Bug 12 修复）：返回问题列表，空 = 通过。
 
@@ -912,6 +980,7 @@ def parse_config(raw: dict[str, Any]) -> GatewayConfig:
         providers=providers, server=server, auth=auth,
         circuit=circuit, observability=observability, pricing=pricing,
         download=_parse_download(raw),
+        model_sync=_parse_model_sync(raw),
         aliases=_parse_aliases(raw.get("aliases")),
     )
     # Bug 12 修复: 结构性校验，坏配置立刻抛友好错误（启动/热重载都能拦住）

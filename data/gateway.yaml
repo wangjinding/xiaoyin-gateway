@@ -585,5 +585,15 @@ download:
   - cos-platform-outputs.agnes-ai.cn
   - maas-watermark-prod-new.cn-wlcb.ufileos.com
   max_bytes: 67108864
+
+# 模型清单同步（2026-12-07 新增，老板要求：「模型与供应商」页加同步模型，仅管理员）
+#   数据源与落盘规则复用 scripts/sync_models.py（opencode/agnes/dots）和
+#   scripts/sync_onemin.py（onemin）。页面上的「同步模型」按钮调 POST /api/models/sync。
+model_sync:
+  enabled: true            # 每日自动同步总开关（老板定：默认开）
+  schedule: "00:00"        # 每天几点执行（本地时区 HH:MM）
+  providers: []            # 参与同步的供应商；空 = 全部（opencode/agnes/dots/onemin）
+  apply: true              # true = 抓到差异直接落盘（脚本自带备份+回读校验）；false = 只报告
+  timeout: 600             # 单次同步超时秒数
 auth:
   session_ttl_minutes: 1440

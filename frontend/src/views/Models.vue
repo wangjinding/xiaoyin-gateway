@@ -10,6 +10,35 @@
       </div>
     </div>
 
+    <!-- 模型清单同步（2026-12-07 新增，仅管理员）：手动触发 + 定时状态。
+         数据源复用 scripts/sync_models.py（opencode/agnes/dots）与 sync_onemin.py（onemin）。 -->
+    <div v-if="isAdmin" class="card sync-card">
+      <div class="card-h">
+        <b>{{ t('models.syncTitle') }}</b>
+        <span class="sub">{{ t('models.syncHint') }}</span>
+        <div class="pager">
+          <span v-if="syncStatus" class="pill" :class="syncStatus.enabled ? 'ok' : 'mute'">
+            {{ syncStatus.enabled
+               ? t('models.syncAutoOn', { s: syncStatus.schedule })
+               : t('models.syncAutoOff') }}
+          </span>
+          <el-button type="primary" size="small" @click="openSync()">
+            {{ t('models.syncBtn') }}
+          </el-button>
+        </div>
+      </div>
+      <div class="sync-meta">
+        <span>{{ t('models.syncLast', { t: fmtSyncTime(syncStatus && syncStatus.last_run_at) }) }}</span>
+        <span>{{ t('models.syncNext', { t: fmtSyncTime(syncStatus && syncStatus.next_run_at) }) }}</span>
+        <span v-if="syncStatus && syncStatus.running" class="sync-running">
+          {{ t('models.syncRunning') }}
+        </span>
+        <span v-if="syncStatus && syncStatus.last_error" class="sync-err">
+          {{ t('models.syncLastErr', { e: syncStatus.last_error }) }}
+        </span>
+      </div>
+    </div>
+
     <div class="grid2">
 
       <!-- 供应商：状态取 /health 的熔断器，Key 是否配置取同一份数据 -->
@@ -227,6 +256,49 @@
         </div>
       </div>
     </div>
+
+    <!-- 同步弹窗：选供应商 + 选模式（检测/落盘）→ 结果表 -->
+    <el-dialog v-model="syncOpen" :title="t('models.syncTitle')" width="720px" destroy-on-close>
+      <div class="sync-form">
+        <div class="sync-label">{{ t('models.syncProviders') }}</div>
+        <el-checkbox-group v-model="syncPicked">
+          <el-checkbox v-for="p in SYNC_PROVIDERS" :key="p.key" :value="p.key">{{ p.name }}</el-checkbox>
+        </el-checkbox-group>
+
+        <div class="sync-label">{{ t('models.syncMode') }}</div>
+        <el-radio-group v-model="syncApply">
+          <el-radio :value="false">{{ t('models.syncDry') }}</el-radio>
+          <el-radio :value="true">{{ t('models.syncApply') }}</el-radio>
+        </el-radio-group>
+        <div class="sync-tip">{{ t('models.syncApplyHint') }}</div>
+      </div>
+
+      <div v-if="syncResult" class="sync-result">
+        <div class="sync-sum">
+          {{ t('models.syncSummary', {
+               a: syncResult.summary.added, r: syncResult.summary.removed,
+               c: syncResult.summary.changed, ms: syncResult.duration_ms }) }}
+        </div>
+        <el-table :data="syncRows" size="small" :empty-text="t('common.empty')">
+          <el-table-column prop="provider" :label="t('models.provider')" min-width="110" />
+          <el-table-column prop="cfg" :label="t('models.syncCfg')" width="90" />
+          <el-table-column prop="added" :label="t('models.syncAdded')" width="90" />
+          <el-table-column prop="removed" :label="t('models.syncRemoved')" width="90" />
+          <el-table-column prop="changed" :label="t('models.syncChanged')" width="90" />
+          <el-table-column prop="sample" :label="t('models.syncSample')" min-width="220" show-overflow-tooltip />
+        </el-table>
+        <div v-if="syncResult.errors && syncResult.errors.length" class="sync-err">
+          {{ syncResult.errors.join('；') }}
+        </div>
+      </div>
+
+      <template #footer>
+        <el-button @click="syncOpen = false">{{ t('common.close') }}</el-button>
+        <el-button type="primary" :loading="syncLoading" @click="runSync()">
+          {{ t('models.syncStart') }}
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -642,11 +714,95 @@ const renewText = computed(() => {
   return `${fmtRemain(t - nowTick.value)} · ${abs}`
 })
 
+// ── 模型清单同步（2026-12-07 新增，仅管理员）────────────────────────
+//   后端把 scripts/sync_models.py + sync_onemin.py 包成两个接口：
+//     GET  /api/models/sync/status   → 开关/定时/上次结果
+//     POST /api/models/sync          → 手动触发（providers + apply）
+//   默认 apply=false（只检测）是安全默认：落盘会改 gateway.yaml，必须显式选。
+const SYNC_PROVIDERS = [
+  { key: 'opencode', name: 'OpenCode Go' },
+  { key: 'agnes', name: 'Agnes AI' },
+  { key: 'dots', name: 'Dots AI' },
+  { key: 'onemin', name: '1min.AI' },
+]
+const syncOpen = ref(false)
+const syncLoading = ref(false)
+const syncPicked = ref<string[]>(SYNC_PROVIDERS.map((p) => p.key))
+const syncApply = ref(false)
+const syncStatus = ref<any>(null)
+const syncResult = ref<any>(null)
+
+// 结果表：把后端 {providers:{key:{added,removed,*_drift}}} 摊平成一行一个供应商
+const syncRows = computed(() => {
+  const r = syncResult.value
+  if (!r || !r.providers) return []
+  return Object.entries(r.providers).map(([key, pv]: [string, any]) => {
+    const changed = ['protocol_drift', 'free_drift', 'ctx_drift', 'price_drift']
+      .reduce((n, k) => n + ((pv && pv[k] && pv[k].length) || 0), 0)
+    const added = (pv && pv.added) || []
+    const removed = (pv && pv.removed) || []
+    const sample = [
+      ...added.slice(0, 3).map((x: any) => '+ ' + (typeof x === 'string' ? x : x.id)),
+      ...removed.slice(0, 2).map((x: any) => '- ' + (typeof x === 'string' ? x : (x.id || x))),
+    ].join('  ')
+    const meta = SYNC_PROVIDERS.find((p) => p.key === key)
+    return {
+      provider: meta ? meta.name : key,
+      cfg: pv ? (pv.cfg_count ?? pv.cfg_total ?? '-') : '-',
+      added: added.length,
+      removed: removed.length,
+      changed,
+      sample: sample || '—',
+    }
+  })
+})
+
+function fmtSyncTime(v: any): string {
+  if (!v) return '—'
+  try { return String(v).replace('T', ' ').slice(0, 19) } catch { return String(v) }
+}
+
+async function loadSyncStatus() {
+  try { syncStatus.value = await api('/api/models/sync/status') } catch { /* 非 admin 或无权限：静默 */ }
+}
+
+function openSync() {
+  syncResult.value = null
+  syncOpen.value = true
+  loadSyncStatus()
+}
+
+async function runSync() {
+  if (syncLoading.value) return
+  if (!syncPicked.value.length) { ElMessage.warning(t('models.syncPickAtLeastOne')); return }
+  syncLoading.value = true
+  try {
+    syncResult.value = await api('/api/models/sync', {
+      method: 'POST',
+      body: JSON.stringify({ providers: syncPicked.value, apply: syncApply.value }),
+    })
+    const sum = (syncResult.value && syncResult.value.summary) || {}
+    if (syncResult.value && syncResult.value.ok) {
+      ElMessage.success(t('models.syncDone', { a: sum.added || 0, r: sum.removed || 0 }))
+      // 落盘后模型清单可能变了，刷新页面数据
+      if (syncApply.value) await load()
+    } else {
+      ElMessage.error(t('models.syncFailed'))
+    }
+    await loadSyncStatus()
+  } catch (e: any) {
+    ElMessage.error(errText(e))
+  } finally {
+    syncLoading.value = false
+  }
+}
+
 onMounted(async () => {
   await load()
   await loadOcUsage()
   ocTimer = setInterval(loadOcUsage, 10_000)          // 数据每 10 秒拉一次
   tickTimer = setInterval(() => { nowTick.value = Date.now() }, 1_000)  // 倒计时每秒走
+  if (isAdmin.value) loadSyncStatus()                                   // 同步状态（仅管理员）
 })
 
 onUnmounted(() => {
@@ -761,4 +917,15 @@ onUnmounted(() => {
 .alias-sel { width: 340px; max-width: 100%; }
 .alias-hint { margin-top: 8px; font-size: 11.5px; line-height: 1.65; color: var(--muted-2); }
 .alias-warn { color: var(--warn); }
+
+/* 模型同步（2026-12-07）：卡片 + 弹窗内的表单与结果表 */
+.sync-card { margin-bottom: var(--gap); }
+.sync-meta { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12px; color: var(--muted-2); }
+.sync-running { color: var(--blue, #3a7bfc); }
+.sync-err { color: var(--warn); font-size: 12px; }
+.sync-form { display: flex; flex-direction: column; gap: 10px; }
+.sync-label { font-size: 13px; font-weight: 600; margin-top: 4px; }
+.sync-tip { font-size: 11.5px; color: var(--muted-2); line-height: 1.6; }
+.sync-result { margin-top: 14px; }
+.sync-sum { font-size: 12.5px; color: var(--muted-2); margin-bottom: 8px; }
 </style>
