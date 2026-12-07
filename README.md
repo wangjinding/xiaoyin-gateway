@@ -631,7 +631,7 @@ curl "http://localhost:8808/v1/videos/<video_id>?model=agnes-video-2.5-flash&wai
 「模型与供应商」页顶部新增「同步模型」卡片：**仅 admin 可见**，支持手动触发与每日定时。
 
 - **手动**：弹窗里选供应商 + 模式（只检测 / 检测并写入），结果按供应商列出新增、下线、变更条数及示例 id。
-- **定时**：`gateway.yaml` 的 `model_sync` 段控制，默认**每天 00:00 自动执行并落盘**。
+- **定时**：默认**每天 00:00 自动执行并落盘**；点卡片上的「设置」可改自动同步开关、执行时刻（HH:mm）、默认模式、参与供应商，保存即写入 `gateway.yaml` 的 `model_sync` 段并热重载。
 
 ```yaml
 model_sync:
