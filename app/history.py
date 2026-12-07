@@ -29,11 +29,6 @@ import re
 import threading
 
 KINDS = ("chat", "images", "videos")
-
-# 第三十八轮：智能体会话复用本模块，类别形如 `agent_<slug>`（见 docs/agents-dev-plan.md ㉑）。
-#   理由：会话列表要的"新建 / 切换 / 重命名 / 删除 / 按账号隔离 / 容量裁剪"这里全都有，
-#   新开一套端点纯属重复。slug 形态已在 AgentStore 校验过（小写字母数字连字符）。
-AGENT_KIND_PREFIX = "agent_"
 _AGENT_KIND_RE = re.compile(r"^agent_[a-z][a-z0-9-]{1,31}$")
 # 各类别的容量按"内容天然体量"分开定：对话一条就是一整段多轮消息（正文可能很长），
 # 图像一条只有 URL + prompt，视频一条带一段上游 raw 回执 —— 一刀切会把对话正文截坏。

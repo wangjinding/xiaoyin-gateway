@@ -1,5 +1,5 @@
 <template>
-  <div class="app" :class="{ 'on-agents': route.name === 'agents' }">
+  <div class="app">
     <!-- 宽屏：侧栏常驻 -->
     <aside v-if="!isMobile" class="rail">
       <SideNav :groups="groups" />
@@ -7,7 +7,7 @@
 
     <div class="main">
       <!-- 宽屏顶栏：页面标题 + 副标题 + 连接状态 + 主题 / 刷新 / 通知 / 账号 -->
-      <header v-if="!isMobile && route.name !== 'agents'" class="top">
+      <header v-if="!isMobile" class="top">
         <div>
           <h2>{{ pageTitle }}</h2>
           <div v-if="pageSub" class="crumb">{{ pageSub }}</div>
@@ -158,8 +158,6 @@ const pageTitle = computed(() => {
   return key ? t(`nav.menu${key}`) : t('nav.control')
 })
 const pageSub = computed(() => {
-  // 智能体页整块是内嵌的 DSH，不需要副标题（也给 iframe 多留点高度）
-  if (route.name === 'agents') return ''
   const key = String(route.name || '')
   const sub = t(`nav.sub${key}`)
   // 没写副标题的页面，t() 会把 key 原样返回 —— 这时显示连接地址兜底

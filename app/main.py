@@ -62,8 +62,6 @@ from app.video_owners import VideoOwnerStore
 from app.model_sync import (run_sync as _model_run_sync, status_dict as _model_sync_status,
                            model_sync_loop as _model_sync_loop)
 from app import settings as gw_settings
-from app.agents import AgentStore, AgentsError
-from app import agents_routes
 
 # 功能 8: 读取 .env（若存在），补充 token 等环境变量。
 #   项目根 .env：不覆盖真实 env（override=False）；
@@ -92,8 +90,6 @@ else:
     CONFIG_PATH = _PROJECT_ROOT / "data" / "gateway.yaml"
 
 config: GatewayConfig = load_config(CONFIG_PATH)
-# 智能体（第三十八轮）：定义存 data/agents.yaml（可入库），会话复用 history
-_agents_store = AgentStore(os.environ.get("GATEWAY_AGENTS_PATH"))
 _metrics = Metrics(enabled=config.server.metrics_enabled)
 _access = AccessLog(maxlen=config.observability.access_log_maxlen)
 _limiter = RateLimiter()
@@ -709,14 +705,6 @@ async def unhandled_error_guard(request: Request, call_next):
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
     resp = await call_next(request)
-    # 内嵌 DSH（/agent/*）：安全头由运行时自己给，网关不要覆盖
-    #   —— 它的启动页用内联脚本定义 __DSH_BOOT__/__ModuleLoader__，
-    #      套上网关的 script-src 'self' 会被 CSP 拦成白屏；
-    #      X-Frame-Options: DENY 也会让控制台无法用 iframe 嵌入。
-    _path = request.url.path
-    if _path == "/agent" or _path.startswith("/agent/"):
-        return resp
-
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("X-Frame-Options", "DENY")
     resp.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -3863,20 +3851,6 @@ def _model_ids_and_aliases() -> tuple[list[str], list[str]]:
         for m in (p.models or []):
             ids.append(m.id)
     return ids, list((cfg.aliases or {}).keys())
-
-
-# 注意：_require_admin / _json_object 定义在本文件更靠后的位置 —— 用 lambda 延迟解析，
-# 避免"install 时名字还不存在"。安装只发生在 import 期，但调用发生在请求期，安全。
-agents_routes.install(
-    app,
-    store=_agents_store,
-    require_auth=require_auth,
-    require_admin=lambda req: _require_admin(req),
-    json_body=lambda req: _json_object(req),
-    model_index=_model_ids_and_aliases,
-)
-
-# 内嵌 DSH Web：/agent → 127.0.0.1:8899（只走回环，公网不加口子）
 
 
 @app.get("/auth/users")
