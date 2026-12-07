@@ -115,17 +115,29 @@
       <div class="lat-toolbar">
         <span class="muted-2">{{ t('models.speedtestHint', { n: SPEEDTEST_MAX_CONCURRENCY }) }}</span>
         <span style="flex:1"></span>
+        <el-button size="small" @click="toggleAllGroups()">
+          {{ allGroupsOpen ? t('models.collapseAll') : t('models.expandAll') }}
+        </el-button>
         <el-button size="small" :loading="latTesting" :disabled="latRunningCount > 0" @click="runSpeedtest()">
           {{ latTesting ? t('models.testingShort') : t('models.speedtest') }}
         </el-button>
       </div>
-      <el-table :data="modelRows" size="small" v-loading="loading">
+      <el-table :data="groupedModelRows" size="small" v-loading="loading"
+                :span-method="groupSpan" :row-class-name="groupRowClass">
         <el-table-column :label="t('models.id')" min-width="215">
           <template #default="{ row }">
+            <!-- 2026-12-07（老板要求）：按供应商分组折叠，默认收起，可一键展开/收起 -->
+            <div v-if="row.__group" class="grp-head" @click="toggleGroup(row.provider)">
+              <Icon :name="isGroupOpen(row.provider) ? 'chevron-down' : 'chevron-right'" :size="14" />
+              <b>{{ row.provider_name }}</b>
+              <span class="pill mute grp-count">{{ t('models.groupModelCount', { n: row.count }) }}</span>
+            </div>
+            <template v-else>
             <span class="code">{{ row.id }}</span>
             <!-- 2026-09-21（老板要求）：免费标志直接跟在模型名后面
                  2026-09-24：区分「免费」与「限时免费」 -->
             <span v-if="row.free" class="pill free name-free" :title="freeHint(row)">{{ freeText(row) }}</span>
+            </template>
           </template>
         </el-table-column>
         <el-table-column :label="t('models.type')" width="90">
@@ -664,6 +676,73 @@ const modelRows = computed(() =>
   models.value.map((m) => ({ ...m, key_set: keySet.value[m.provider_name], goMeta: m.go || null })),
 )
 
+// ── 模型清单按供应商分组折叠（2026-12-07，老板要求）──────────────────────
+//   模型一多表格就没法看：默认全部收起，只显示每家供应商一行；点标题行或「全部展开」再看明细。
+//   用 el-table 的 span-method 把分组行横跨所有列，模型行保持原样 —— 这样所有列功能
+//   （格式/能力/套餐/测速）都不用动。
+const groupOpen = ref<Set<string>>(new Set())
+
+// 供应商 key → 展示名（顺序按 health 里 providers 的顺序，缺了再按 models 里出现顺序兜底）
+const providerNameOf = computed(() => {
+  const map: Record<string, string> = {}
+  const p = health.value.providers || {}
+  for (const k of Object.keys(p)) map[k] = p[k].name || k
+  for (const m of models.value as any[]) {
+    if (m.provider && !map[m.provider]) map[m.provider] = m.provider_name || m.provider
+  }
+  return map
+})
+
+// 按供应商分组后的行：每组第一行是分组头（__group=true），展开时紧跟其模型行
+const groupedModelRows = computed(() => {
+  const groups = new Map<string, any[]>()
+  for (const row of modelRows.value as any[]) {
+    const key = row.provider || 'unknown'
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key)!.push(row)
+  }
+  const out: any[] = []
+  for (const [key, rows] of groups) {
+    out.push({
+      __group: true, __rowKey: 'grp:' + key,
+      provider: key, provider_name: providerNameOf.value[key] || key, count: rows.length,
+    })
+    if (groupOpen.value.has(key)) out.push(...rows)
+  }
+  return out
+})
+
+const allGroupsOpen = computed(() =>
+  (providerNameOf.value && Object.keys(providerNameOf.value).length > 0)
+  && Object.keys(providerNameOf.value).every((k) => groupOpen.value.has(k)),
+)
+
+function isGroupOpen(key: string): boolean { return groupOpen.value.has(key) }
+
+function toggleGroup(key: string) {
+  const next = new Set(groupOpen.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  groupOpen.value = next
+}
+
+function toggleAllGroups() {
+  if (allGroupsOpen.value) groupOpen.value = new Set()
+  else groupOpen.value = new Set(Object.keys(providerNameOf.value))
+}
+
+// 分组行横跨全部列（8 列）；其余行正常渲染
+function groupSpan({ row, columnIndex }: any) {
+  if (row && row.__group) {
+    return columnIndex === 0 ? { rowspan: 1, colspan: 8 } : { rowspan: 0, colspan: 0 }
+  }
+  return undefined
+}
+
+function groupRowClass({ row }: any) {
+  return row && row.__group ? 'grp-row' : ''
+}
+
 const providerRows = computed(() => {
   const p = health.value.providers || {}
   return Object.keys(p).map((k) => {
@@ -1013,6 +1092,12 @@ onUnmounted(() => {
 .alias-warn { color: var(--warn); }
 
 /* 模型同步（2026-12-07）：卡片 + 弹窗内的表单与结果表 */
+/* 模型清单分组折叠（2026-12-07） */
+.grp-head { display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; padding: 2px 0; }
+.grp-head:hover b { color: var(--blue, #3a7bfc); }
+.grp-count { margin-left: 2px; }
+:deep(.grp-row) td { background: var(--bg-2, #f6f7f9) !important; }
+
 .sync-card { margin-top: var(--gap-lg); }   /* 与上方 KPI 卡片拉开间距（.page 没有统一子元素间距） */
 .sync-meta { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12px; color: var(--muted-2); }
 .sync-running { color: var(--blue, #3a7bfc); }

@@ -781,6 +781,9 @@ export default {
     syncCfgKeepLogsHint: 'How many sync log records to keep (1-500)',
     regionLimitedTag: 'Region locked',
     regionLimitedHint: 'Not available in some regions (calls from mainland China may get 403 RegionError)',
+    groupModelCount: '{n} models',
+    expandAll: 'Expand all',
+    collapseAll: 'Collapse all',
   },
   history: {
     saveFail: 'History could not be saved to the gateway (it may be lost on refresh) — check your session or network',

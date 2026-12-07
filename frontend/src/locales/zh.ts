@@ -784,6 +784,9 @@ export default {
     syncCfgKeepLogsHint: '保留最近多少份同步日志（1-500）',
     regionLimitedTag: '区域限制',
     regionLimitedHint: '官方标注部分地区不可用（如中国大陆出口调用可能返回 403 RegionError）',
+    groupModelCount: '{n} 个模型',
+    expandAll: '全部展开',
+    collapseAll: '全部收起',
   },
   history: {
     saveFail: '历史未能保存到服务端（刷新后可能丢失），请检查登录状态或网络',
