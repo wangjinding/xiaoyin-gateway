@@ -177,16 +177,21 @@ function buildBody(payload: Record<string, any>, protocol: Protocol): Record<str
   if (protocol === 'responses') {
     const input: any[] = []
     for (const m of rest) {
+      // ⚠ 内容块类型按角色区分（2026-12-07 实测报错修正）：
+      //   Responses API 里 user/system 消息用 input_text，**assistant 历史必须用 output_text**
+      //   —— 全写成 input_text 会被上游拒绝：content type 'input_text' is not valid on
+      //   'assistant' messages（多轮对话第一轮就 400）。
+      const textType = m.role === 'assistant' ? 'output_text' : 'input_text'
       if (Array.isArray(m.content)) {
-        // 带图：转成 responses 的 input_image / input_text 块
+        // 带图：只可能出现在 user 消息上 → input_image
         const parts: any[] = []
         for (const c of m.content) {
-          if (c && c.type === 'text') parts.push({ type: 'input_text', text: c.text || '' })
+          if (c && c.type === 'text') parts.push({ type: textType, text: c.text || '' })
           else if (c && c.type === 'image_url') parts.push({ type: 'input_image', image_url: c.image_url?.url || c.image_url })
         }
         input.push({ type: 'message', role: m.role, content: parts })
       } else {
-        input.push({ type: 'message', role: m.role, content: [{ type: 'input_text', text: String(m.content ?? '') }] })
+        input.push({ type: 'message', role: m.role, content: [{ type: textType, text: String(m.content ?? '') }] })
       }
     }
     const body: Record<string, any> = {
