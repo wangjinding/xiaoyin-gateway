@@ -782,6 +782,8 @@ export default {
     syncLastResult: '上次结果：+{a} / −{r} / ~{c}',
     syncCfgKeepLogs: '日志保留',
     syncCfgKeepLogsHint: '保留最近多少份同步日志（1-500）',
+    regionLimitedTag: '区域限制',
+    regionLimitedHint: '官方标注部分地区不可用（如中国大陆出口调用可能返回 403 RegionError）',
   },
   history: {
     saveFail: '历史未能保存到服务端（刷新后可能丢失），请检查登录状态或网络',

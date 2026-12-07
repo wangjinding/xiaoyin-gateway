@@ -144,6 +144,11 @@ class ModelInfo:
     #   由 scripts/sync_models.py 按文档自动维护（撤标注时整行删掉）。
     #   同样只是标注：/v1/models 带出、前端标签文案据此切换，不参与路由/限流/计费。
     free_limited: bool = False
+    # 2026-12-07（老板要求）: 是否**区域限制**模型（官方标注部分地区不可用，如 OpenCode 的
+    #   beam-free / muse-spark-contributor 在中国大陆出口会 403 RegionError）。
+    #   纯标注：/v1/models 带出 `region_limited`，前端列表显示「区域限制」标签；
+    #   不参与路由/限流/熔断——这些模型照常可被调用，能不能用取决于调用方出口。
+    region_limited: bool = False
     # 第三十三轮（2026-09-24，老板要求：接口加入上下文参数）: 模型的**上下文窗口**
     #   与**最大输出**（单位 token）。0 = 未知/未标注（非文本模型天然没有）。
     #   来源与维护：
@@ -447,6 +452,9 @@ class GatewayConfig:
                     # 2026-09-24: 「免费」还是「限时免费」—— 前端标签文案据此切换
                     #   （免费 / 限时免费），也带进 /v1/models 让接口调用方知道优惠可能到期。
                     "free_limited": bool(m.free_limited),
+                    # 2026-12-07: 区域限制标记（官方标注部分地区不可用）。
+                    #   前端「能力」列打「区域限制」标签，/v1/models 也带出。
+                    "region_limited": bool(m.region_limited),
                     # 第三十三轮（2026-09-24）: 上下文窗口 / 最大输出（token）。0 = 未标注。
                     #   前端「能力」列与 /v1/models 均带出，调用方据此决定单次请求塞多长的对话。
                     "context_window": int(m.context_window or 0),
@@ -885,6 +893,7 @@ def parse_config(raw: dict[str, Any]) -> GatewayConfig:
                       type=m.get("type", "text"), vision=_opt_bool(m.get("vision"), "providers.*.models.*.vision", False),
                       free=_opt_bool(m.get("free"), "providers.*.models.*.free", False),
                       free_limited=_opt_bool(m.get("free_limited"), "providers.*.models.*.free_limited", False),
+                      region_limited=_opt_bool(m.get("region_limited"), "providers.*.models.*.region_limited", False),
                       context_window=_opt_int(m.get("context_window"), "providers.*.models.*.context_window", 0),
                       max_output_tokens=_opt_int(m.get("max_output_tokens"), "providers.*.models.*.max_output_tokens", 0),
                       params=_parse_model_params(

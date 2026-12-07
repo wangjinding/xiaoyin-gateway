@@ -105,14 +105,16 @@ OC_SKIPPED: list[str] = []
 # 本机出口在中国大陆，实测这三个模型都是 403 RegionError「This model is not available
 # in your country」（zen 与 inference 两条地址都试过，换地址没用；key 本身正常，
 # 同批新模型 minimax-m3.1-flash-free / step-5-preview 都是 200）。
-# 口径：**跳过不落盘**——不新增；网关里已有的按"文档已不收录"处理（删掉）。
-# 以后换到境外出口、或文档解除限制，把 id 从这里移走即可恢复同步。
+# 口径（2026-12-07 老板改）：**不再跳过**。这些模型照样同步进配置，只是打上
+#   `region_limited: true` 标记，前端列表会显示「区域限制」，让使用者知道当前出口
+#   可能 403 RegionError。判断依据优先用接口的 go.limited_regions；接口没给时用下面的
+#   已知 id 兜底（官方文档脚注里写明的三个）。
 OC_REGION_BLOCKED = {
     "beam-free",
     "muse-spark-1.3-contributor",
     "muse-spark-1.2-contributor",
 }
-OC_REGION_SKIPPED: list[str] = []
+OC_REGION_LIMITED: list[str] = []   # 本次同步识别出的区域限制模型（仅用于报告）
 
 # ── 2026-11-19 文档二次改版：Endpoints 表不再逐条列 URL ──────────────
 # 官方把 `## Endpoints` 改成了「去看 console 页 / 用 models 接口」，HTML 里
@@ -185,26 +187,27 @@ def fetch_opencode() -> dict[str, dict]:
 
     models: dict[str, dict] = {}
     skipped: list[str] = []
-    region_skipped: list[str] = []
+    region_limited: list[str] = []
     for m in payload["data"]:
         mid = m.get("id")
         if not mid or (m.get("type") or "chat") != "chat":
             continue
-        if (m.get("go") or {}).get("limited_regions") or mid in OC_REGION_BLOCKED:
-            region_skipped.append(mid)
-            continue
+        limited = bool((m.get("go") or {}).get("limited_regions") or mid in OC_REGION_BLOCKED)
+        if limited:
+            region_limited.append(mid)
         proto, keys = _oc_protocol_from_api(m)
         if proto is None:
             skipped.append(f"{mid}（{'/'.join(keys) or '无 api 字段'}）")
             continue
         models[mid] = {"name": m.get("name") or mid,
                        "protocol": proto,
-                       "free": _oc_is_free(m)}
+                       "free": _oc_is_free(m),
+                       "region_limited": limited}
 
     if not models:
         raise RuntimeError("OpenCode models 接口返回 0 个可用模型（接口可能改版）")
     OC_SKIPPED[:] = sorted(skipped)
-    OC_REGION_SKIPPED[:] = sorted(region_skipped)
+    OC_REGION_LIMITED[:] = sorted(region_limited)
     return models
 
 
@@ -226,7 +229,7 @@ def _fetch_opencode_html() -> dict[str, dict]:
     html = _get(OC_DOC_URL)
     models: dict[str, dict] = {}
     skipped: list[str] = []
-    region_skipped: list[str] = []
+    region_limited: list[str] = []
     for row in re.findall(r"<tr>(.*?)</tr>", html, re.S):
         cells = [_strip_tags(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
         if len(cells) < 4 or "opencode.ai/" not in cells[2]:
@@ -235,14 +238,15 @@ def _fetch_opencode_html() -> dict[str, dict]:
         if proto is None:
             skipped.append(cells[1])
             continue
-        if cells[1] in OC_REGION_BLOCKED:
-            region_skipped.append(cells[1])
-            continue
-        models[cells[1]] = {"name": cells[0], "protocol": proto, "free": False}
+        limited = cells[1] in OC_REGION_BLOCKED
+        if limited:
+            region_limited.append(cells[1])
+        models[cells[1]] = {"name": cells[0], "protocol": proto, "free": False,
+                            "region_limited": limited}
     if not models:
         raise RuntimeError("OpenCode 文档没解析出 Endpoints 表（页面可能改版）")
     OC_SKIPPED[:] = sorted(skipped)
-    OC_REGION_SKIPPED[:] = sorted(region_skipped)
+    OC_REGION_LIMITED[:] = sorted(region_limited)
 
     # 免费模型：价格表里 Input/Output 都是 Free 的那些（名字对 id 做归一匹配）
     by_norm = {_norm(mid): mid for mid in models}
@@ -586,9 +590,15 @@ def diff(cfg: dict, oc_doc: dict, agnes_doc: dict,
         if have_ctx != want["context"] or (want.get("output") and have_out != want["output"]):
             oc_ctx_drift.append({"id": mid, "cfg_ctx": have_ctx, "doc_ctx": want["context"],
                                  "cfg_out": have_out, "doc_out": want.get("output") or have_out})
+    # 区域限制标记漂移：文档（接口）说受限 / 配置里没标 → 要补；解除 → 要撤
+    region_drift = [{"id": mid, "doc": bool(meta.get("region_limited")),
+                     "cfg": bool(oc_cur[mid].get("region_limited"))}
+                    for mid, meta in sorted(oc_doc.items())
+                    if mid in oc_cur and bool(meta.get("region_limited")) != bool(oc_cur[mid].get("region_limited"))]
     report["opencode"] = {
         "doc_count": len(oc_doc), "cfg_count": len(oc_cur),
-        "added": [{"id": k, "name": v["name"], "protocol": v["protocol"], "free": v["free"]}
+        "added": [{"id": k, "name": v["name"], "protocol": v["protocol"], "free": v["free"],
+                   "region_limited": bool(v.get("region_limited"))}
                   for k, v in sorted(oc_doc.items()) if k not in oc_cur],
         "removed": oc_drop,
         "protected": oc_keep,
@@ -596,7 +606,8 @@ def diff(cfg: dict, oc_doc: dict, agnes_doc: dict,
         "free_drift": free_drift,
         "ctx_drift": oc_ctx_drift,
         "skipped": list(OC_SKIPPED),
-        "region_skipped": list(OC_REGION_SKIPPED),
+        "region_limited": list(OC_REGION_LIMITED),
+        "region_drift": region_drift,
     }
 
     # Agnes
@@ -711,14 +722,17 @@ def render(report: dict) -> str:
         lines += [f"    ~ {d['id']}  网关={d['cfg_ctx']:,}/{d['cfg_out']:,}"
                   f"  来源={d['doc_ctx']:,}/{d['doc_out']:,}" for d in oc["ctx_drift"]]
     if not any(oc[k] for k in ("added", "removed", "protocol_drift", "free_drift",
-                               "ctx_drift")):
+                               "ctx_drift", "region_drift")):
         lines.append("  无漂移 ✓")
     if oc.get("skipped"):
         lines.append("  跳过（文档端点不是三条网关协议线，网关不支持）：")
         lines += [f"    · {m}" for m in oc["skipped"]]
-    if oc.get("region_skipped"):
-        lines.append("  跳过（文档/实测：对中国大陆出口不可用，RegionError）：")
-        lines += [f"    · {m}" for m in oc["region_skipped"]]
+    if oc.get("region_limited"):
+        lines.append("  区域限制（照常同步，配置带 region_limited 标记）：")
+        lines += [f"    · {m}" for m in oc["region_limited"]]
+    if oc.get("region_drift"):
+        lines.append("  区域限制标记变更：")
+        lines += [f"    · {d['id']} → {'标记' if d['doc'] else '撤销'}" for d in oc["region_drift"]]
 
     lines.append("")
     lines.append(f"== Agnes ==  文档 {ag['doc_count']} 个 / 网关 {ag['cfg_count']} 个")
@@ -792,7 +806,7 @@ def render(report: dict) -> str:
 
 
 _DRIFT_KEYS = ("added", "removed", "protocol_drift", "free_drift", "price_drift",
-               "ctx_drift")
+               "ctx_drift", "region_drift")
 
 
 def has_drift(report: dict) -> bool:
@@ -938,6 +952,8 @@ def _render_model_block(provider: str, mid: str, meta: dict, date: str,
         out.append(f'{key_pad}protocols: ["{meta.get("protocol") or "chat/completions"}"]\n')
         if meta.get("free"):
             out.append(f"{key_pad}free: true     # 官方价格表标 Free\n")
+    if provider == "opencode" and meta.get("region_limited"):
+        out.append(f"{key_pad}region_limited: true     # {date} 自动同步：官方标注部分地区不可用\n")
     elif meta.get("input") is not None:
         out.append(f"{key_pad}# 文档现价 ¥{meta['input']:g}/M 输入、¥{meta['output']:g}/M 输出\n")
     if provider == "agnes" and meta.get("free"):
@@ -984,6 +1000,25 @@ def _set_free(seg: list[str], want: bool, date: str) -> list[str]:
             return seg[:i] + [f"{pad}free: {'true' if want else 'false'}     # {comment}\n"] + seg[i + 1:]
     if want:
         return _insert_after(seg, r"^\s*type:", f"{pad}free: true     # {note}\n")
+    return seg
+
+
+def _set_region_limited(seg: list[str], want: bool, date: str) -> list[str]:
+    """块内设置/撤销 `region_limited: true`（2026-12-07 老板要求：区域限制模型也要同步，
+    但要在模型列表里带标识）。
+
+    · want=True  → 没有该行就插在 type: 之后；已有则保留；
+    · want=False → 有该行就整行删掉（解除限制时撤标记）。
+    """
+    pad = " " * _key_indent(seg)
+    note = f"{date} 自动同步：官方标注 region limited"
+    for i, ln in enumerate(seg):
+        if re.match(r"^\s*region_limited:\s*", ln):
+            if want:
+                return seg
+            return seg[:i] + seg[i + 1:]
+    if want:
+        return _insert_after(seg, r"^\s*type:", f"{pad}region_limited: true     # {note}\n")
     return seg
 
 
@@ -1067,7 +1102,7 @@ def build_plan(report: dict, cfg: dict, oc_doc: dict, agnes_doc: dict,
     pricing = (cfg.get("pricing") or {}).get("per_model") or {}
     plan: dict = {"add": {}, "remove": {}, "price_set": {}, "price_add": {},
                   "proto_add": {}, "free_set": {}, "agnes_free": {}, "ctx_set": {},
-                  "dots_free": {}}
+                  "dots_free": {}, "region_set": {}}
     for prov in SYNC_PROVIDERS:
         plan["add"][prov] = {m["id"]: m for m in report[prov]["added"]}
         plan["remove"][prov] = list(report[prov]["removed"])
@@ -1078,6 +1113,8 @@ def build_plan(report: dict, cfg: dict, oc_doc: dict, agnes_doc: dict,
     # 第三十三轮: 上下文窗口 / 最大输出（models.dev + Agnes 文档）→ 块内改值
     # Dots 的免费标记（布尔）：试用结束 / 恢复免费都在这里落到配置
     plan["dots_free"] = {d["id"]: d["doc_free"] for d in (report.get("dots") or {}).get("free_drift", [])}
+    # 2026-12-07: 区域限制标记（opencode）→ 块内加/撤 region_limited 行
+    plan["region_set"] = {d["id"]: d["doc"] for d in (report.get("opencode") or {}).get("region_drift", [])}
     plan["ctx_set"] = {d["id"]: {"context": d["doc_ctx"], "output": d["doc_out"]}
                        for d in (report["opencode"]["ctx_drift"] + report["agnes"]["ctx_drift"]
                                  + (report.get("dots") or {}).get("ctx_drift", []))}
@@ -1206,6 +1243,14 @@ def apply_plan(text: str, plan: dict, date: str) -> str:
             s0, e0 = blocks[mid]
             lines[s0:e0] = _set_free(lines[s0:e0], plan["dots_free"][mid], date)
 
+    # 3b2) 区域限制标记（2026-12-07）——同样倒序处理，字段插在 type: 之后
+    if plan.get("region_set"):
+        blocks = _find_model_blocks(lines, "opencode")
+        mids = [m for m in plan["region_set"] if m in blocks]
+        for mid in sorted(mids, key=lambda m: blocks[m][0], reverse=True):
+            s0, e0 = blocks[mid]
+            lines[s0:e0] = _set_region_limited(lines[s0:e0], bool(plan["region_set"][mid]), date)
+
     # 3c) 上下文窗口 / 最大输出（第三十三轮）——同一套倒序处理，字段插在块的 type: 之后。
     if plan.get("ctx_set"):
         for prov in SYNC_PROVIDERS:
@@ -1289,6 +1334,9 @@ def verify(new_text: str, cfg_before: dict, plan: dict) -> list[str]:
     for mid, want in plan["free_set"].items():
         if bool(oc2.get(mid, {}).get("free")) != bool(want):
             problems.append(f"免费标记 {mid} 没改成 {want}")
+    for mid, want in plan.get("region_set", {}).items():
+        if bool(oc2.get(mid, {}).get("region_limited")) != bool(want):
+            problems.append(f"区域限制标记 {mid} 没改成 {want}")
     # Agnes 的免费标注：True（免费）/ "limited"（限时免费）/ None（该没有标注）
     ag2 = {m["id"]: m for m in (cfg2.get("providers", {}).get("agnes") or {}).get("models", [])}
     # 第三十三轮: 上下文窗口 / 最大输出真写进去了

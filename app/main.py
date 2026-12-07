@@ -1548,6 +1548,9 @@ def _models_payload_base():
                      "free": bool(m.get("free")),
                      # 2026-09-24: 免费是否带期限（限时免费）—— 前端标签文案据此切换
                      "free_limited": bool(m.get("free_limited")),
+                     # 2026-12-07: 区域限制标记（官方标注部分地区不可用）；前端打「区域限制」标签，
+                     #   调用方据此判断是否需要换出口（中国大陆出口可能 403 RegionError）。
+                     "region_limited": bool(m.get("region_limited")),
                      # 第三十三轮（2026-09-24）: 上下文窗口 / 最大输出（token）。0 = 未标注
                      #   （非文本模型、或上游/文档都没给这个数）。调用方据此规划单次请求规模。
                      "context_window": int(m.get("context_window") or 0),

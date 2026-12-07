@@ -165,7 +165,11 @@
             <span v-if="paramKeys(row).length" class="pill warn cap" :title="paramNote(row)">
               <Icon name="lock" :size="12" />{{ t('models.paramTag') }}
             </span>
-            <span v-if="!row.vision && !paramKeys(row).length" class="muted-2">—</span>
+            <!-- 2026-12-07（老板要求）：区域限制模型也在列表里出现，用地球图标标出来 -->
+            <span v-if="row.region_limited" class="pill warn cap" :title="t('models.regionLimitedHint')">
+              <Icon name="globe" :size="12" />{{ t('models.regionLimitedTag') }}
+            </span>
+            <span v-if="!row.vision && !paramKeys(row).length && !row.region_limited" class="muted-2">—</span>
           </template>
         </el-table-column>
         <!-- 2026-11-19（老板要求）：OpenCode Go 的套餐额度与训练策略。
@@ -566,6 +570,8 @@ const textModelRows = computed(() =>
     free: !!m.free,
     // 免费是否带期限（2026-09-24）：Agnes 的限时免费档，标签文案换成「限时免费」
     free_limited: !!m.free_limited,
+    // 2026-12-07：区域限制（官方标注部分地区不可用）——列表里打标，提醒当前出口可能 403
+    region_limited: !!m.region_limited,
     // 模型级强制参数（第二十五轮）：被上游固定住的采样参数，用挂锁标注出来。
     paramNote: paramKeys(m).length ? paramNote(m) : '',
     // 支持的格式（第二十七轮）：悬浮这一行就能看到「能用哪几条线 + 本次测速走的哪条」
