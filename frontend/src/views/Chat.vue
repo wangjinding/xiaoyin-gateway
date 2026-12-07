@@ -527,12 +527,29 @@ function onInputFocus() {
 // ── 展示用：本条对话的时间 / 耗时 / token 合计 ──
 // 只在组件内记（stamps 不落历史、不改接口也不进会话存储），刷新后历史消息没有时间戳，
 // 对应字段就不显示，而不是编一个值。
-const stamps = ref<Record<number, { at: number; ms?: number }>>({})
+const stamps = ref<Record<number, { at: number; ms?: number; firstAt?: number }>>({})
 function markStart(id: number) { stamps.value[id] = { at: Date.now() } }
+// 2026-12-07：记录首 token 到达时间 —— 生成速度要排除"等首字"的排队/思考时间，
+//   否则思考型模型的 tok/s 会被严重低估。
+function markFirstToken(id: number) {
+  const s = stamps.value[id]
+  if (s && s.firstAt == null) s.firstAt = Date.now()
+}
 function markEnd(id: number) {
   const s = stamps.value[id]
   if (s && s.ms == null) s.ms = Date.now() - s.at
 }
+// 流式期间每 200ms 推一次，让「已用时长 / 实时速度」动起来
+const liveTick = ref(0)
+let liveTimer: ReturnType<typeof setInterval> | null = null
+function startLiveTick() {
+  if (liveTimer) return
+  liveTimer = setInterval(() => { liveTick.value = Date.now() }, 200)
+}
+function stopLiveTick() {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null }
+}
+
 const pad2 = (n: number) => String(n).padStart(2, '0')
 function fmtClock(ms: number) {
   const d = new Date(ms)
@@ -546,6 +563,30 @@ function fmtStamp(ms: number) {
     ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
     : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
 }
+/** 生成速度（tok/s）：用「首个 token 之后」的耗时算输出速度。
+ *  排除等首字的时间 —— 思考型模型的首 token 可能要等几秒，算进去会把速度显得很慢。 */
+function genSpeed(m: ChatMessage, s: { at: number; ms?: number; firstAt?: number } | undefined): number | null {
+  if (!s || s.ms == null) return null
+  const ct = m.usage?.completion_tokens
+  if (!ct || ct <= 0) return null
+  const startOffset = s.firstAt != null ? s.firstAt - s.at : 0
+  const genMs = s.ms - startOffset
+  // 生成阶段过短（<150ms）时速度没有参考价值，直接不显示
+  if (genMs < 150) return null
+  return ct / (genMs / 1000)
+}
+
+/** 流式进行中的实时速度（字符/秒估算，tok 数还没拿到）—— 只为让用户看到「在动、多快」。 */
+function liveSpeed(m: ChatMessage, s: { at: number; firstAt?: number } | undefined): number | null {
+  if (!m.streaming || !s) return null
+  const begin = s.firstAt ?? s.at
+  const dur = (Date.now() - begin) / 1000
+  if (dur < 0.4) return null
+  const chars = (m.content || '').length + (m.reasoning || '').length
+  if (chars < 4) return null
+  return chars / dur
+}
+
 function metaText(m: ChatMessage): string {
   const s = stamps.value[m.id]
   const parts: string[] = []
@@ -553,6 +594,15 @@ function metaText(m: ChatMessage): string {
   if (m.role === 'assistant') {
     if (m.meta?.served) parts.push(m.meta.served)
     if (s && s.ms != null) parts.push((s.ms / 1000).toFixed(1) + 's')
+    // 速度：完成后给精确 tok/s；流式中给实时估算 字/s（liveTick 驱动重渲染）
+    void liveTick.value
+    const sp = genSpeed(m, s)
+    if (sp != null) {
+      parts.push(sp.toFixed(1) + ' tok/s')
+    } else if (m.streaming) {
+      const lv = liveSpeed(m, s)
+      if (lv != null) parts.push('≈' + lv.toFixed(0) + t('chat.speedChars'))
+    }
     if (m.usage) parts.push(tokensText(m.usage))
   }
   return parts.join(' · ')
@@ -678,10 +728,16 @@ async function runStream(_input: string) {
   messages.value.push(reply)
   streaming.value = true
   abortCtrl = new AbortController()
+  startLiveTick()
   persist(); scrollToBottom()
 
   const handle = (chunk: any) => {
     if (chunk.error) { reply.error = chunk.error; return }
+    // 2026-12-07：首个有内容的 chunk 到达 → 记首 token 时间（速度计算的起点）
+    if ((chunk.choices && chunk.choices[0] && chunk.choices[0].delta &&
+         (chunk.choices[0].delta.content || chunk.choices[0].delta.reasoning_content))) {
+      markFirstToken(reply.id)
+    }
     // 网关元信息帧（首次出现 served/provider 时记录）
     if (chunk.served_model || chunk.provider) {
       reply.meta = {
@@ -702,7 +758,13 @@ async function runStream(_input: string) {
     scrollToBottom()
   }
 
-  const fin = () => { reply.streaming = false; streaming.value = false; markEnd(reply.id); persist(); scrollToBottom() }
+  const fin = () => {
+    reply.streaming = false
+    streaming.value = false
+    stopLiveTick()
+    markEnd(reply.id)
+    persist(); scrollToBottom()
+  }
 
   try {
     await streamChatByProtocol(buildPayload(), handle, abortCtrl.signal, currentProtocol.value)
@@ -775,7 +837,7 @@ onMounted(() => {
   restore()
   loadModels()
 })
-onUnmounted(() => { if (abortCtrl) abortCtrl.abort() })
+onUnmounted(() => { if (abortCtrl) abortCtrl.abort(); stopLiveTick() })
 
 // 内容变化时自动滚动到底部（跟随流式输出）
 watch(messages, scrollToBottom, { deep: true })
